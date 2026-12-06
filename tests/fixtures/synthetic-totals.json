@@ -1,0 +1,9 @@
+{
+  "company": "Synthetic & Co",
+  "period": { "from": "2026-04-01", "to": "2026-04-30" },
+  "voucherType": "Receipt",
+  "totals": [
+    { "ledger": "Synthetic Bank", "debit": "12.30", "credit": "0" },
+    { "ledger": "=Synthetic customer", "debit": "0", "credit": "12.30" }
+  ]
+}

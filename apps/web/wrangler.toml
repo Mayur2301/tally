@@ -1,0 +1,7 @@
+name = "tally-workspace-pilot"
+pages_build_output_dir = "./dist"
+compatibility_date = "2025-06-01"
+
+[[services]]
+binding = "TALLY_API"
+service = "tally-workspace-api-pilot"

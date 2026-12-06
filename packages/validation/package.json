@@ -1,0 +1,10 @@
+{
+    "private": true,
+    "exports": "./src/index.ts",
+    "name": "@tally/validation",
+    "version": "0.1.0",
+    "type": "module",
+    "dependencies": {
+        "zod": "^4.6.7"
+    }
+}

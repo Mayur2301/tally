@@ -1,0 +1,13 @@
+appId: com.tallyconnector.desktop
+productName: Tally Connector
+artifactName: TallyConnector-Setup-${version}.${ext}
+directories:
+  output: release
+files:
+  - out/**
+win:
+  target: nsis
+nsis:
+  oneClick: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true

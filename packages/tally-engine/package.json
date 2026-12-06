@@ -1,0 +1,10 @@
+{
+    "private": true,
+    "exports": "./src/index.ts",
+    "name": "@tally/tally-engine",
+    "version": "0.1.0",
+    "type": "module",
+    "dependencies": {
+        "fast-xml-parser": "^5.12.1"
+    }
+}

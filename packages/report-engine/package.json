@@ -1,0 +1,11 @@
+{
+    "private": true,
+    "exports": "./src/index.ts",
+    "name": "@tally/report-engine",
+    "version": "0.1.0",
+    "type": "module",
+    "dependencies": {
+        "decimal.js": "^10.6.0",
+        "exceljs": "^4.4.0"
+    }
+}

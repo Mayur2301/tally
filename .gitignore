@@ -1,7 +1,7 @@
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
 # dependencies
-/node_modules
+node_modules/
 /.pnp
 .pnp.*
 .yarn/*
@@ -39,3 +39,18 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+/dist/
+*.xlsx
+
+**/.dev.vars
+!/apps/web/.env.example
+/apps/web/dist/
+/apps/api/dist/
+/apps/desktop/out/
+/apps/desktop/release/
+
+!/.env.example
+/apps/api/.wrangler/
+/supabase/.temp/
+/tallyhttp.log

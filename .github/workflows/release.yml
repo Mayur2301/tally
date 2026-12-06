@@ -1,0 +1,86 @@
+name: Build and verify Tally Workspace
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm run build -w @tally/web
+      - run: npm exec -w @tally/api -- wrangler deploy --dry-run --outdir dist
+      - name: Build Windows installer and updater metadata
+        shell: powershell
+        run: |
+          $feed = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download"
+          npm run dist -w @tally/desktop -- --publish never "--config.publish.provider=generic" "--config.publish.url=$feed"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path -LiteralPath 'apps/desktop/release/latest.yml')) {
+            @'
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const root = 'apps/desktop/';
+          const { version } = JSON.parse(readFileSync(root + 'package.json', 'utf8'));
+          const installer = 'TallyConnector-Setup-' + version + '.exe';
+          const bytes = readFileSync(root + 'release/' + installer);
+          const sha512 = createHash('sha512').update(bytes).digest('base64');
+          writeFileSync(root + 'release/latest.yml', [
+            'version: ' + version, 'files:', '  - url: ' + installer,
+            '    sha512: ' + sha512, '    size: ' + bytes.length,
+            'path: ' + installer, 'sha512: ' + sha512,
+            'releaseDate: ' + new Date().toISOString(), '',
+          ].join('\n'));
+          '@ | node --input-type=module
+          }
+      - name: Smoke-test the Windows installer
+        shell: powershell
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'tally-install-smoke'
+          $installer = Resolve-Path 'apps/desktop/release/TallyConnector-Setup-*.exe'
+          $setup = Start-Process -FilePath $installer.Path -ArgumentList @('/S', "/D=$target") -PassThru -Wait -WindowStyle Hidden
+          if ($setup.ExitCode -ne 0) { throw "Installer exited with $($setup.ExitCode)" }
+          $binary = Join-Path $target 'Tally Connector.exe'
+          if (!(Test-Path -LiteralPath $binary)) { throw 'Installed executable missing' }
+          $app = Start-Process -FilePath $binary -ArgumentList '--connector-smoke-test' -PassThru -WindowStyle Hidden
+          if (!$app.WaitForExit(30000)) { Stop-Process -Id $app.Id; throw 'Connector smoke test timed out' }
+          if ($app.ExitCode -ne 0) { throw "Connector smoke test exited with $($app.ExitCode)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            apps/desktop/release/TallyConnector-Setup-*.exe
+            apps/desktop/release/TallyConnector-Setup-*.exe.blockmap
+            apps/desktop/release/latest.yml
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: Publish tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes TallyConnector-Setup-*.exe TallyConnector-Setup-*.exe.blockmap latest.yml

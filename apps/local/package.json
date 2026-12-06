@@ -1,0 +1,7 @@
+{
+    "private":  true,
+    "exports":  "./src/cli.ts",
+    "name":  "@tally/local",
+    "version":  "0.1.0",
+    "type":  "module"
+}

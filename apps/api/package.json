@@ -1,0 +1,1 @@
+{"name":"@tally/api","private":true,"type":"module","scripts":{"dev":"wrangler dev","deploy":"wrangler deploy"},"devDependencies":{"wrangler":"^4.171.0"},"dependencies":{"@supabase/supabase-js":"^2.120.0","hono":"^4.13.23","zod":"^4.6.7"}}

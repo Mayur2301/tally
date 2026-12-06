@@ -1,0 +1,803 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { cors } from 'hono/cors';
+import { HTTPException } from 'hono/http-exception';
+import { z } from 'zod';
+import { datasets } from '../../../packages/types/src/index.ts';
+import { openapi } from './openapi.ts';
+import { companyName, periodSchema, reportSchema } from '../../../packages/validation/src/index.ts';
+
+type Env = { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string; WEB_ORIGIN: string; PILOT_ALLOWED_USER_IDS?: string };
+type Db = SupabaseClient;
+type Actor = { id: string; organisation?: string; device?: string; scopes?: string[] };
+type Variables = { db: Db; actor: Actor };
+const app = new Hono<{ Bindings: Env; Variables: Variables }>();
+const api = app.basePath('/api/v1');
+const identifier = z.uuid();
+const label = z.string().trim().min(1).max(120);
+const scopes = z.array(z.enum(['companies:read', 'exports:write', 'exports:read'])).min(1).max(3);
+const formats = { xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', csv: 'text/csv', json: 'application/json' } as const;
+const formatSchema = z.enum(['xlsx','csv','json']);
+const pagination = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(100),
+  offset: z.coerce.number().int().min(0).max(100_000).default(0),
+});
+
+function database(env: Env): Db {
+  if (!env.SUPABASE_URL?.trim() || !env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+    throw new HTTPException(503, { message: 'Supabase backend configuration is missing' });
+  }
+  return createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+async function digest(secret: string) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function secret(prefix: string) {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return prefix + Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function fail(status: 400 | 401 | 403 | 404 | 409 | 429 | 500, message: string): never {
+  throw new HTTPException(status, { message });
+}
+
+function checked<T>(outcome: { data: T; error: { message: string } | null }): T {
+  if (outcome.error) {
+    const message = outcome.error.message;
+    if (['Device limit reached', 'Company limit reached', 'Monthly export limit reached',
+      'Idempotency key reused', 'Company unavailable', 'Device revoked', 'Delete or transfer your organisations before deleting your account'].includes(message)) fail(409, message);
+    fail(500, 'Database operation failed');
+  }
+  return outcome.data;
+}
+
+async function rate(db: Db, subject: string, limit: number) {
+  if (!checked(await db.rpc('consume_tally_rate', { p_subject: subject, p_limit: limit }))) fail(429, 'Rate limit exceeded');
+}
+
+async function membership(db: Db, actor: Actor, org: string, scope?: string, owner = false) {
+  if (actor.scopes) {
+    if (owner || actor.organisation !== org || !scope || !actor.scopes.includes(scope)) fail(403, 'Access denied');
+    return 'key';
+  }
+  if (actor.device) fail(403, 'Access denied');
+  const member = checked(await db.from('organisation_members').select('role')
+    .eq('organisation_id', org).eq('user_id', actor.id).maybeSingle());
+  if (!member || (owner && member.role !== 'owner')) fail(403, 'Access denied');
+  return member.role as string;
+}
+
+async function canAccessCompany(db: Db, actor: Actor, org: string, company: string, scope: string) {
+  const role = await membership(db, actor, org, scope);
+  if (role !== 'member') return;
+  const grant = checked(await db.from('company_permissions').select('company_id')
+    .eq('user_id', actor.id).eq('company_id', company).maybeSingle());
+  if (!grant) fail(403, 'Access denied');
+}
+
+app.onError((error, c) => {
+  if (error instanceof HTTPException) return c.json({ success: false, error: error.message }, error.status);
+  if (error instanceof z.ZodError) return c.json({ success: false, error: 'Invalid request', issues: error.issues.map(({ path, message }) => ({ path, message })) }, 400);
+  if (error instanceof SyntaxError) return c.json({ success: false, error: 'Invalid JSON' }, 400);
+  return c.json({ success: false, error: 'Internal error' }, 500);
+});
+app.notFound((c) => c.json({ success: false, error: 'Route unavailable' }, 404));
+app.get('/health', (c) => c.json({ status: 'ok' }));
+app.get('/openapi.json', (c) => c.json(openapi));
+app.get('/docs', (c) => {
+  const nonce = secret('');
+  c.header('Content-Security-Policy', `default-src 'none'; script-src 'nonce-${nonce}' https://unpkg.com; style-src https://unpkg.com 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'`);
+  c.header('Referrer-Policy', 'no-referrer');
+  return c.html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Tally Workspace API</title><link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css"
+    integrity="sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc" crossorigin="anonymous">
+    </head><body><div id="swagger-ui"></div><script src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js"
+    integrity="sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+" crossorigin="anonymous"></script>
+    <script nonce="${nonce}">SwaggerUIBundle({url:'/openapi.json',dom_id:'#swagger-ui',validatorUrl:null,persistAuthorization:false});</script>
+    </body></html>`);
+});
+const publicCors = cors({ origin: (origin, c) => origin === c.env.WEB_ORIGIN ? origin : null });
+app.get('/connector-release', publicCors, async (c) => {
+  const release = checked(await database(c.env).from('software_versions').select('version,url,published_at')
+    .lte('published_at', new Date().toISOString()).order('published_at', { ascending: false }).limit(1).maybeSingle());
+  return c.json({ data: release });
+});
+app.get('/pricing', publicCors, async (c) => {
+  const plans = checked(await database(c.env).from('subscription_plans')
+    .select('id,company_limit,device_limit,monthly_exports,monthly_price_minor,currency').order('company_limit'));
+  return c.json({ data: plans });
+});
+
+api.use('*', cors({
+  origin: (origin, c) => origin === c.env.WEB_ORIGIN ? origin : null,
+  allowHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Lease-Id'],
+  allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+}));
+api.use('*', bodyLimit({ maxSize: 8388608, onError: (c) => c.json({ success: false, error: 'Request exceeds 8 MiB' }, 413) }));
+api.use('*', async (c, next) => {
+  c.header('Cache-Control', 'no-store');
+  const db = database(c.env);
+  c.set('db', db);
+  if (c.req.path === '/api/v1/connector/activate') return next();
+  const token = c.req.header('Authorization')?.match(/^Bearer ([^ ]+)$/u)?.[1];
+  if (!token || token.length > 4096) fail(401, 'Authentication required');
+  let actor: Actor;
+  if (token.startsWith('td_')) {
+    const credential = checked(await db.from('device_credentials').select('device_id').eq('secret_hash', await digest(token)).maybeSingle());
+    if (!credential) fail(401, 'Invalid device credential');
+    const device = checked(await db.from('devices').select('id,organisation_id').eq('id', credential.device_id).is('revoked_at', null).maybeSingle());
+    if (!device) fail(401, 'Invalid device credential');
+    actor = { id: device.id, device: device.id, organisation: device.organisation_id };
+  } else if (token.startsWith('tk_')) {
+    const key = checked(await db.from('api_keys').select('id,organisation_id,scopes').eq('secret_hash', await digest(token))
+      .is('revoked_at', null).gt('expires_at', new Date().toISOString()).maybeSingle());
+    if (!key) fail(401, 'Invalid API key');
+    const subscription = checked(await db.from('subscriptions').select('subscription_plans!inner(api_access)')
+      .eq('organisation_id', key.organisation_id).eq('subscription_plans.api_access', true).maybeSingle());
+    if (!subscription) fail(403, 'Plan does not include API access');
+    actor = { id: key.id, organisation: key.organisation_id, scopes: key.scopes };
+  } else {
+    const { data, error } = await db.auth.getUser(token);
+    if (error || !data.user) fail(401, 'Invalid session');
+    if (c.env.PILOT_ALLOWED_USER_IDS !== undefined &&
+        !c.env.PILOT_ALLOWED_USER_IDS.split(',').map((value) => value.trim()).includes(data.user.id)) {
+      const approval = checked(await db.from('pilot_workspace_access').select('user_id').eq('user_id', data.user.id).maybeSingle());
+      if (!approval) fail(403, 'This pilot is limited to approved accounts');
+    }
+    actor = { id: data.user.id };
+  }
+  if (Boolean(actor.device) !== c.req.path.startsWith('/api/v1/connector/')) fail(403, 'Access denied');
+  await rate(db, (actor.device ? 'device:' : actor.scopes ? 'key:' : 'user:') + actor.id, 120);
+  c.set('actor', actor);
+  return next();
+});
+
+api.get('/organisations', async (c) => {
+  const { db, actor } = c.var;
+  if (actor.scopes) fail(403, 'Access denied');
+  return c.json({ data: checked(await db.from('organisation_members').select('role,organisations(id,name)')
+    .eq('user_id', actor.id)) });
+});
+api.get('/connector-download/access', async (c) => {
+  const { db, actor } = c.var;
+  if (actor.scopes) fail(403, 'Sign in to download the Windows connector');
+  const membership = checked(await db.from('organisation_members').select('organisation_id')
+    .eq('user_id', actor.id).limit(1).maybeSingle());
+  if (!membership) fail(403, 'Create or join an organisation before downloading the Windows connector');
+  return c.body(null, 204);
+});
+api.post('/organisations', async (c) => {
+  const { db, actor } = c.var;
+  if (actor.scopes) fail(403, 'Access denied');
+  const { name } = z.object({ name: label }).strict().parse(await c.req.json());
+  return c.json({ id: checked(await db.rpc('create_tally_org', { p_name: name, p_user: actor.id })) }, 201);
+});
+api.post('/organisations/:org/activation-codes', async (c) => {
+  const { db, actor } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  const code = secret('ta_');
+  const expires_at = new Date(Date.now() + 10 * 60_000).toISOString();
+  checked(await db.from('activation_codes').insert({ secret_hash: await digest(code), organisation_id: org, expires_at }));
+  return c.json({ code, expires_at }, 201);
+});
+api.get('/organisations/:org/devices', async (c) => {
+  const { db, actor } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  return c.json({ data: checked(await db.from('devices').select('id,name,last_seen_at,revoked_at').eq('organisation_id', org).limit(100)) });
+});
+api.delete('/organisations/:org/devices/:id', async (c) => {
+  const { db, actor } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  const id = identifier.parse(c.req.param('id'));
+  checked(await db.from('devices').update({ revoked_at: new Date().toISOString() }).eq('id', id).eq('organisation_id', org));
+  return c.body(null, 204);
+});
+
+api.post('/connector/activate', async (c) => {
+  const db = c.var.db;
+  await rate(db, 'activate:' + await digest(c.req.header('CF-Connecting-IP') ?? 'local'), 15);
+  const { code, name } = z.object({ code: z.string().regex(/^ta_[0-9a-f]{48}$/u), name: label }).strict().parse(await c.req.json());
+  const credential = secret('td_');
+  const id = checked(await db.rpc('pair_tally_device', { p_code: await digest(code), p_name: name, p_hash: await digest(credential) }));
+  if (!id) fail(401, 'Activation code expired or already used');
+  return c.json({ id, credential }, 201);
+});
+api.post('/connector/companies', async (c) => {
+  const { db, actor } = c.var;
+  const { names } = z.object({ names: z.array(companyName).max(100) }).strict().parse(await c.req.json());
+  checked(await db.rpc('set_tally_companies', { p_device: actor.id, p_names: [...new Set(names)] }));
+  return c.body(null, 204);
+});
+api.post('/connector/logout', async (c) => {
+  checked(await c.var.db.from('devices').update({ revoked_at: new Date().toISOString() }).eq('id', c.var.actor.id));
+  return c.body(null, 204);
+});
+api.post('/connector/poll', async (c) => {
+  const { db, actor } = c.var;
+  checked(await db.from('devices').update({ last_seen_at: new Date().toISOString() }).eq('id', actor.id).is('revoked_at', null));
+  const [job] = checked(await db.rpc('claim_tally_job', { p_device: actor.id, p_job: null })) as unknown[];
+  return c.json({ job: job ?? null, poll_after_seconds: 60 });
+});
+api.post('/connector/heartbeat', async (c) => {
+  checked(await c.var.db.from('devices').update({ last_seen_at: new Date().toISOString() }).eq('id', c.var.actor.id).is('revoked_at', null));
+  return c.body(null, 204);
+});
+api.post('/connector/jobs/:id/claim', async (c) => {
+  const [job] = checked(await c.var.db.rpc('claim_tally_job', {
+    p_device: c.var.actor.id, p_job: identifier.parse(c.req.param('id')),
+  })) as unknown[];
+  if (!job) fail(409, 'Job unavailable');
+  return c.json({ job });
+});
+api.post('/connector/jobs/:id/progress', async (c) => {
+  const { status, lease_id } = z.object({ status: z.enum(['processing', 'uploading']), lease_id: identifier }).strict().parse(await c.req.json());
+  if (!checked(await c.var.db.rpc('update_tally_job', {
+    p_device: c.var.actor.id, p_job: identifier.parse(c.req.param('id')), p_lease: lease_id, p_status: status,
+  }))) fail(409, 'Job lease unavailable');
+  return c.body(null, 204);
+});
+api.post('/connector/jobs/:id/fail', async (c) => {
+  const { lease_id } = z.object({ lease_id: identifier }).strict().parse(await c.req.json());
+  if (!checked(await c.var.db.rpc('update_tally_job', {
+    p_device: c.var.actor.id, p_job: identifier.parse(c.req.param('id')), p_lease: lease_id, p_status: 'failed',
+  }))) fail(409, 'Job lease unavailable');
+  return c.body(null, 204);
+});
+api.post('/connector/jobs/:id/result', async (c) => {
+  const { db, actor } = c.var;
+  const id = identifier.parse(c.req.param('id'));
+  const lease = identifier.parse(c.req.header('X-Lease-Id'));
+  const args = { p_device: actor.id, p_job: id, p_lease: lease };
+  const job = checked(await db.from('extraction_jobs').select('parameters').eq('id', id).eq('device_id', actor.id).maybeSingle());
+  if (!job) fail(404, 'Job unavailable');
+  const format = formatSchema.parse(job.parameters.dataset ? 'json' : job.parameters.format ?? 'xlsx');
+  const contentType = formats[format];
+  const path = `${actor.organisation}/${id}/${lease}.${format}`;
+  const bucket = db.storage.from('tally-exports');
+  if (c.req.header('Content-Type') !== contentType) fail(400, 'Incorrect result content type');
+  const existing = checked(await db.from('export_files').select('object_path').eq('job_id', id).maybeSingle());
+  if (existing?.object_path === path) return c.body(null, 204);
+  if (!checked(await db.rpc('update_tally_job', { ...args, p_status: 'uploading' }))) fail(409, 'Job lease unavailable');
+  const data = await c.req.arrayBuffer();
+  if (!data.byteLength || (format === 'xlsx' && (data.byteLength < 4 || new DataView(data).getUint32(0) !== 0x504b0304))) {
+    fail(400, 'Invalid export file');
+  }
+  const upload = await bucket.upload(path, data, { contentType, upsert: false });
+  if (upload.error && (upload.error as { statusCode?: string }).statusCode !== '409') fail(500, 'Upload failed');
+  if (!checked(await db.rpc('update_tally_job', { ...args, p_status: 'completed', p_path: path }))) {
+    await bucket.remove([path]);
+    fail(409, 'Job lease unavailable');
+  }
+  return c.body(null, 204);
+});
+
+api.get('/companies', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const role = await membership(db, actor, org, 'companies:read');
+  const page = pagination.parse({ limit: c.req.query('limit'), offset: c.req.query('offset') });
+  let query = db.from('tally_companies').select('id,name,device_id,devices!inner(revoked_at)')
+    .eq('organisation_id', org).eq('enabled', true).is('devices.revoked_at', null);
+  if (role === 'member') {
+    const grants = checked(await db.from('company_permissions').select('company_id').eq('user_id', actor.id));
+    if (!grants?.length) return c.json({ data: [], pagination: page });
+    query = query.in('id', grants.map((row) => row.company_id));
+  }
+  return c.json({ data: checked(await query.order('name').order('id').range(page.offset, page.offset + page.limit - 1)), pagination: page });
+});
+api.get('/companies/:id', async (c) => {
+  const { actor, db } = c.var;
+  const id = identifier.parse(c.req.param('id'));
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  await canAccessCompany(db, actor, org, id, 'companies:read');
+  const row = checked(await db.from('tally_companies').select('id,name,device_id')
+    .eq('organisation_id', org).eq('id', id).eq('enabled', true).maybeSingle());
+  if (!row) fail(404, 'Company unavailable');
+  return c.json({ data: row });
+});
+async function queueExport(c: Context<{ Bindings: Env; Variables: Variables }>, custom: boolean, preview = false) {
+  const { actor, db } = c.var;
+  const raw: unknown = await c.req.json();
+  const inputSchema = z.object({ organisation_id: identifier.optional(), company_id: identifier,
+    period: periodSchema, voucher_type: companyName.default('Receipt'), format: formatSchema.default('xlsx') });
+  const input = custom ? inputSchema.extend({ report: reportSchema }).strict().parse(raw) : inputSchema.strict().parse(raw);
+  const org = identifier.parse(input.organisation_id ?? actor.organisation);
+  const key = z.string().min(8).max(128).parse(c.req.header('Idempotency-Key'));
+  if (custom && input.format !== 'xlsx') fail(400, 'Custom reports require XLSX');
+  await canAccessCompany(db, actor, org, input.company_id, 'exports:write');
+  const id = checked(await db.rpc('queue_tally_export', {
+    p_org: org, p_company: input.company_id, p_actor: actor.id, p_key: key,
+    p_params: { period: input.period, voucher_type: input.voucher_type, format: preview ? 'json' : input.format,
+      ...(preview ? { preview: true } : {}), ...('report' in input ? { report: input.report } : {}) },
+  }));
+  const current = checked(await db.from('extraction_jobs').select('status').eq('id', id).eq('organisation_id', org).single());
+  return c.json({ success: true, job_id: id, status: current?.status }, 202);
+}
+
+api.post('/exports', (c) => queueExport(c, false));
+api.post('/reports/custom', (c) => queueExport(c, true));
+api.post('/reports/custom/preview', (c) => queueExport(c, true, true));
+
+async function queueDataset(c: Context<{ Bindings: Env; Variables: Variables }>, dataset: (typeof datasets)[number]) {
+  const { actor, db } = c.var;
+  const organisation = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const company = identifier.parse(c.req.query('company_id'));
+  const key = z.string().min(8).max(128).parse(c.req.header('Idempotency-Key'));
+  const master = ['ledgers','ledger-groups','inventory','stock-groups','cost-centres'].includes(dataset);
+  const period = master ? undefined : periodSchema.parse({ from: c.req.query('from'), to: c.req.query('to') });
+  const type = companyName.optional().parse(c.req.query('voucher_type'));
+  const ledger = dataset === 'bank-transactions' || dataset === 'gst-transactions' ? companyName.parse(c.req.query('ledger')) : undefined;
+  await canAccessCompany(db, actor, organisation, company, 'exports:write');
+  const id = checked(await db.rpc('queue_tally_export', {
+    p_org: organisation, p_company: company, p_actor: actor.id, p_key: key,
+    p_params: { dataset, ...(period ? { period } : {}), ...(type ? { voucher_type: type } : {}), ...(ledger ? { ledger } : {}) },
+  }));
+  const current = checked(await db.from('extraction_jobs').select('status').eq('organisation_id', organisation).eq('id', id).single());
+  return c.json({ success: true, job_id: id, status: current?.status }, 202);
+}
+
+for (const dataset of datasets) api.get('/' + dataset, (c) => queueDataset(c, dataset));
+api.get('/outstanding', (c) => queueDataset(c, z.enum(['receivables','payables']).default('receivables').parse(c.req.query('kind'))));
+
+async function getJob(db: Db, actor: Actor, org: string, id: string) {
+  await membership(db, actor, org, 'exports:read');
+  const job = checked(await db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts')
+    .eq('id', id).eq('organisation_id', org).maybeSingle());
+  if (!job) fail(404, 'Job unavailable');
+  await canAccessCompany(db, actor, org, job.company_id, 'exports:read');
+  return job;
+}
+api.get('/jobs/:id', async (c) => {
+  const { db, actor } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  return c.json({ data: await getJob(db, actor, org, identifier.parse(c.req.param('id'))) });
+});
+api.get('/jobs', async (c) => {
+  const { db, actor } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const role = await membership(db, actor, org, 'exports:read');
+  const page = pagination.parse({ limit: c.req.query('limit'), offset: c.req.query('offset') });
+  let query = db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts,parameters').eq('organisation_id', org);
+  if (role === 'member') {
+    const grants = checked(await db.from('company_permissions').select('company_id').eq('user_id', actor.id));
+    if (!grants?.length) return c.json({ data: [], pagination: page });
+    query = query.in('company_id', grants.map((row) => row.company_id));
+  }
+  const rows = checked(await query.order('created_at', { ascending: false }).order('id')
+    .range(page.offset, page.offset + page.limit - 1));
+  return c.json({ data: rows?.map(({ parameters, ...job }) => ({
+    ...job,
+    output_format: parameters?.dataset ? 'json' : parameters?.format ?? 'xlsx',
+  })) ?? [], pagination: page });
+});
+api.post('/jobs/:id/cancel', async (c) => {
+  const { db, actor } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const job = await getJob(db, actor, org, identifier.parse(c.req.param('id')));
+  await canAccessCompany(db, actor, org, job.company_id, 'exports:write');
+  const changed = checked(await db.from('extraction_jobs').update({ status: 'cancelled', lease_id: null, lease_expires_at: null })
+    .eq('id', job.id).eq('organisation_id', org).in('status', ['pending','claimed','processing','uploading']).select('id'));
+  if (!changed?.length) fail(409, 'Job cannot be cancelled');
+  return c.body(null, 204);
+});
+async function signedExport(db: Db, jobId: string) {
+  const file = checked(await db.from('export_files').select('object_path,expires_at').eq('job_id', jobId)
+    .gt('expires_at', new Date().toISOString()).maybeSingle());
+  if (!file) fail(404, 'Export unavailable or expired');
+  const lifetime = Math.min(120, Math.floor((Date.parse(file.expires_at) - Date.now()) / 1000));
+  if (lifetime < 1) fail(404, 'Export unavailable or expired');
+  const link = checked(await db.storage.from('tally-exports').createSignedUrl(file.object_path, lifetime, { download: 'tally-export.' + file.object_path.split('.').at(-1) }));
+  return { url: link?.signedUrl, expires_in: lifetime };
+}
+api.get('/exports/:id', async (c) => {
+  const { db, actor } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const job = await getJob(db, actor, org, identifier.parse(c.req.param('id')));
+  return c.json(await signedExport(db, job.id));
+});
+
+api.post('/api-keys', async (c) => {
+  const { actor, db } = c.var;
+  const input = z.object({ organisation_id: identifier, label, scopes }).strict().parse(await c.req.json());
+  await membership(db, actor, input.organisation_id, undefined, true);
+  const plan = checked(await db.from('subscriptions').select('subscription_plans!inner(api_access)')
+    .eq('organisation_id', input.organisation_id).eq('subscription_plans.api_access', true).maybeSingle());
+  if (!plan) fail(403, 'Plan does not include API access');
+  const key = secret('tk_');
+  const row = checked(await db.from('api_keys').insert({ ...input, secret_hash: await digest(key),
+    expires_at: new Date(Date.now() + 90 * 86400000).toISOString() }).select('id,label,scopes,expires_at').single());
+  return c.json({ ...row, key }, 201);
+});
+api.get('/api-keys', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id'));
+  await membership(db, actor, org, undefined, true);
+  return c.json({ data: checked(await db.from('api_keys').select('id,label,scopes,expires_at,revoked_at')
+    .eq('organisation_id', org).limit(100)) });
+});
+api.delete('/api-keys/:id', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id'));
+  await membership(db, actor, org, undefined, true);
+  checked(await db.from('api_keys').update({ revoked_at: new Date().toISOString() })
+    .eq('organisation_id', org).eq('id', identifier.parse(c.req.param('id'))));
+  return c.body(null, 204);
+});
+api.post('/api-keys/:id/rotate', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id'));
+  await membership(db, actor, org, undefined, true);
+  const id = identifier.parse(c.req.param('id'));
+  const key = secret('tk_');
+  const row = checked(await db.from('api_keys').update({ secret_hash: await digest(key),
+    expires_at: new Date(Date.now() + 90 * 86400000).toISOString() }).eq('organisation_id', org).eq('id', id)
+    .is('revoked_at', null).select('id,label,scopes,expires_at').maybeSingle());
+  if (!row) fail(404, 'API key unavailable');
+  return c.json({ ...row, key });
+});
+
+api.get('/usage', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  await membership(db, actor, org, 'exports:read');
+  const start = new Date();
+  const utcStart = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1)).toISOString();
+  const jobs = await db.from('extraction_jobs').select('id', { count: 'exact', head: true }).eq('organisation_id', org).gte('created_at', utcStart);
+  const devices = await db.from('devices').select('id', { count: 'exact', head: true }).eq('organisation_id', org).is('revoked_at', null);
+  checked(jobs);
+  checked(devices);
+  const plan = checked(await db.from('subscriptions').select('plan_id,complimentary,device_limit_override,subscription_plans(*)').eq('organisation_id', org).single());
+  return c.json({ data: { plan, exports_this_month: jobs.count, active_devices: devices.count, month_start: utcStart } });
+});
+
+api.get('/organisations/:org/members', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  return c.json({ data: checked(await db.from('organisation_members').select('user_id,role').eq('organisation_id', org).limit(100)) });
+});
+api.post('/organisations/:org/invitations', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  const { companies } = z.object({ companies: z.array(identifier).max(100) }).strict().parse(await c.req.json());
+  const ids = [...new Set(companies)];
+  if (ids.length) {
+    const rows = checked(await db.from('tally_companies').select('id').eq('organisation_id', org).eq('enabled', true).in('id', ids));
+    if (rows?.length !== ids.length) fail(400, 'Invalid company selection');
+  }
+  const code = secret('ti_');
+  const expires_at = new Date(Date.now() + 86400000).toISOString();
+  checked(await db.from('team_invitations').insert({ secret_hash: await digest(code), organisation_id: org, company_ids: ids, expires_at }));
+  return c.json({ code, expires_at }, 201);
+});
+api.post('/invitations/accept', async (c) => {
+  const { actor, db } = c.var;
+  if (actor.scopes) fail(403, 'Access denied');
+  const { code } = z.object({ code: z.string().regex(/^ti_[0-9a-f]{48}$/u) }).strict().parse(await c.req.json());
+  const id = checked(await db.rpc('accept_tally_invite', { p_hash: await digest(code), p_user: actor.id }));
+  if (!id) fail(404, 'Invitation expired or already used');
+  return c.json({ id });
+});
+api.delete('/organisations/:org/members/:id', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  if (!checked(await db.rpc('remove_tally_member', { p_org: org, p_user: identifier.parse(c.req.param('id')) }))) fail(404, 'Member unavailable');
+  return c.body(null, 204);
+});
+
+async function platformAdmin(db: Db, actor: Actor) {
+  if (actor.scopes) return false;
+  return !!checked(await db.from('platform_admins').select('user_id').eq('user_id', actor.id).maybeSingle());
+}
+api.get('/profile', async (c) => {
+  const { actor, db } = c.var;
+  if (actor.scopes) fail(403, 'Access denied');
+  const profile = checked(await db.from('profiles').select('display_name').eq('user_id', actor.id).maybeSingle());
+  return c.json({ platform_admin: await platformAdmin(db, actor), display_name: profile?.display_name ?? null });
+});
+api.get('/admin/organisations', async (c) => {
+  if (!(await platformAdmin(c.var.db, c.var.actor))) fail(403, 'Access denied');
+  return c.json({ data: checked(await c.var.db.from('organisations').select('id,name,created_at,subscriptions(plan_id,complimentary,device_limit_override)').order('created_at', { ascending: false }).limit(100)) });
+});
+api.get('/admin/users', async (c) => {
+  const { db, actor } = c.var;
+  if (!(await platformAdmin(db, actor))) fail(403, 'Access denied');
+  const page = z.coerce.number().int().min(1).max(10000).default(1).parse(c.req.query('page'));
+  const perPage = 25;
+  const { data: result, error } = await db.auth.admin.listUsers({ page, perPage });
+  if (error) fail(500, 'Could not list workspace users');
+  const ids = result.users.map((user) => user.id);
+  const memberships = ids.length ? checked(await db.from('organisation_members')
+    .select('user_id,role,organisations(id,name,subscriptions(plan_id,complimentary,device_limit_override))').in('user_id', ids)) ?? [] : [];
+  const approvals = new Set(ids.length ? (checked(await db.from('pilot_workspace_access').select('user_id').in('user_id', ids)) ?? [])
+    .map(({ user_id }) => user_id) : []);
+  const configured = c.env.PILOT_ALLOWED_USER_IDS?.split(',').map((value) => value.trim());
+  return c.json({
+    data: result.users.map((user) => ({
+      id: user.id, email: user.email ?? null, confirmed: !!user.email_confirmed_at, last_sign_in_at: user.last_sign_in_at ?? null,
+      pilot_access: !configured || configured.includes(user.id) || approvals.has(user.id),
+      pilot_access_managed: !!configured && !configured.includes(user.id),
+      memberships: memberships.filter((entry) => entry.user_id === user.id).map(({ role, organisations }) => ({ role, organisation: organisations })),
+    })),
+    next_page: result.users.length === perPage ? page + 1 : null,
+  });
+});
+api.post('/admin/users/:id/pilot-access', async (c) => {
+  const { db, actor } = c.var;
+  if (!(await platformAdmin(db, actor))) fail(403, 'Access denied');
+  const id = identifier.parse(c.req.param('id'));
+  const { allowed } = z.object({ allowed: z.boolean() }).strict().parse(await c.req.json());
+  const configured = c.env.PILOT_ALLOWED_USER_IDS?.split(',').map((value) => value.trim());
+  if (!configured || configured.includes(id)) fail(409, 'Access for this account is configured by deployment');
+  if (allowed) checked(await db.from('pilot_workspace_access').upsert({ user_id: id, approved_by: actor.id }));
+  else checked(await db.from('pilot_workspace_access').delete().eq('user_id', id));
+  return c.body(null, 204);
+});
+api.get('/admin/plans', async (c) => {
+  if (!(await platformAdmin(c.var.db, c.var.actor))) fail(403, 'Access denied');
+  return c.json({ data: checked(await c.var.db.from('subscription_plans').select('*').order('company_limit')) });
+});
+api.post('/admin/organisations/:org/plan', async (c) => {
+  const { actor, db } = c.var;
+  if (!(await platformAdmin(db, actor))) fail(403, 'Access denied');
+  const { plan_id, complimentary, device_limit_override } = z.object({
+    plan_id: z.enum(['free','starter','professional','enterprise']),
+    complimentary: z.boolean().default(false),
+    device_limit_override: z.number().int().min(1).max(100).nullable().default(null),
+  }).strict().parse(await c.req.json());
+  const changed = checked(await db.rpc('set_tally_entitlements', {
+    p_org: identifier.parse(c.req.param('org')), p_plan: plan_id, p_actor: actor.id,
+    p_complimentary: complimentary, p_device_limit: device_limit_override,
+  }));
+  if (!changed) fail(404, 'Organisation unavailable');
+  return c.body(null, 204);
+});
+api.get('/admin/organisations/:org/data', async (c) => {
+  const { actor, db } = c.var;
+  if (!(await platformAdmin(db, actor))) fail(403, 'Access denied');
+  const org = identifier.parse(c.req.param('org'));
+  const { limit, offset } = pagination.parse({ limit: c.req.query('limit'), offset: c.req.query('offset') });
+  const now = new Date();
+  const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+  const [organisation, devices, usage, exports] = await Promise.all([
+    db.from('organisations').select('id,name,subscriptions(plan_id,complimentary,device_limit_override,subscription_plans(device_limit,monthly_exports))').eq('id', org).maybeSingle(),
+    db.from('devices').select('id,name,last_seen_at,revoked_at').eq('organisation_id', org).order('created_at', { ascending: false }).limit(100),
+    db.from('extraction_jobs').select('id', { count: 'exact', head: true }).eq('organisation_id', org).gte('created_at', monthStart),
+    db.from('extraction_jobs').select('id,company_id,created_at,tally_companies(name),export_files!inner(expires_at,object_path)')
+      .eq('organisation_id', org).eq('status', 'completed').gt('export_files.expires_at', now.toISOString())
+      .order('created_at', { ascending: false }).order('id').range(offset, offset + limit - 1),
+  ]);
+  const workspace = checked(organisation);
+  if (!workspace) fail(404, 'Organisation unavailable');
+  checked(usage);
+  return c.json({ data: { workspace, devices: checked(devices), exports_this_month: usage.count,
+    exports: (checked(exports) ?? []).map(({ export_files, ...job }) => {
+      const file = Array.isArray(export_files) ? export_files[0] : export_files;
+      return { ...job, expires_at: file?.expires_at, format: file?.object_path?.split('.').at(-1) };
+    }),
+  } });
+});
+api.post('/admin/organisations/:org/exports/:id', async (c) => {
+  const { db, actor } = c.var;
+  if (!(await platformAdmin(db, actor))) fail(403, 'Access denied');
+  const org = identifier.parse(c.req.param('org'));
+  const id = identifier.parse(c.req.param('id'));
+  const { purpose } = z.object({ purpose: z.enum(['view','download']) }).strict().parse(await c.req.json());
+  const job = checked(await db.from('extraction_jobs').select('id').eq('id', id).eq('organisation_id', org).eq('status', 'completed').maybeSingle());
+  if (!job) fail(404, 'Export unavailable or expired');
+  const link = await signedExport(db, job.id);
+  checked(await db.from('audit_logs').insert({ organisation_id: org, actor: actor.id,
+    action: 'platform.export.' + purpose, details: { job_id: id } }));
+  return c.json(link);
+});
+api.post('/admin/plans/:id', async (c) => {
+  const { actor, db } = c.var;
+  if (!(await platformAdmin(db, actor))) fail(403, 'Access denied');
+  const id = z.enum(['free','starter','professional','enterprise']).parse(c.req.param('id'));
+  const plan = z.object({
+    company_limit: z.number().int().min(1).max(100), device_limit: z.number().int().min(1).max(100),
+    monthly_exports: z.number().int().min(1).max(100_000), api_access: z.boolean(),
+    monthly_price_minor: z.number().int().min(0).max(100_000_000), currency: z.string().regex(/^[A-Z]{3}$/u),
+  }).strict().parse(await c.req.json());
+  checked(await db.from('subscription_plans').update(plan).eq('id', id));
+  return c.body(null, 204);
+});
+
+
+api.get('/organisations/:org/templates', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  if (actor.scopes) fail(403, 'Access denied');
+  await membership(db, actor, org);
+  return c.json({ data: checked(await db.from('report_templates').select('id,name,specification,created_at').eq('organisation_id', org).order('name').limit(100)) });
+});
+api.post('/organisations/:org/templates', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  const plan = checked(await db.from('subscriptions').select('subscription_plans!inner(templates_enabled)')
+    .eq('organisation_id', org).eq('subscription_plans.templates_enabled', true).maybeSingle());
+  if (!plan) fail(403, 'Plan does not include templates');
+  const template = z.object({ name: label, specification: reportSchema }).strict().parse(await c.req.json());
+  const result = await db.from('report_templates').insert({ ...template, organisation_id: org }).select('id,name,specification,created_at').single();
+  if (result.error?.code === '23505') fail(409, 'Template name already exists');
+  return c.json({ data: checked(result) }, 201);
+});
+api.delete('/organisations/:org/templates/:id', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  checked(await db.from('report_templates').delete().eq('organisation_id', org).eq('id', identifier.parse(c.req.param('id'))));
+  return c.body(null, 204);
+});
+api.get('/organisations/:org/schedules', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  return c.json({ data: checked(await db.from('scheduled_reports').select('id,name,company_id,run_every_days,lookback_days,next_run_at,last_outcome')
+    .eq('organisation_id', org).order('next_run_at').limit(100)) });
+});
+api.post('/organisations/:org/schedules', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  const plan = checked(await db.from('subscriptions').select('subscription_plans!inner(scheduling_enabled)')
+    .eq('organisation_id', org).eq('subscription_plans.scheduling_enabled', true).maybeSingle());
+  if (!plan) fail(403, 'Plan does not include scheduled reports');
+  const input = z.object({
+    name: label, company_id: identifier, run_every_days: z.number().int().min(1).max(31),
+    lookback_days: z.number().int().min(1).max(31), voucher_type: companyName.default('Receipt'),
+    template_id: identifier.optional(),
+  }).strict().parse(await c.req.json());
+  const company = checked(await db.from('tally_companies').select('device_id,devices!inner(revoked_at)').eq('organisation_id', org)
+    .eq('id', input.company_id).eq('enabled', true).is('devices.revoked_at', null).maybeSingle());
+  if (!company) fail(404, 'Company unavailable');
+  const template = input.template_id ? checked(await db.from('report_templates').select('specification')
+    .eq('organisation_id', org).eq('id', input.template_id).maybeSingle()) : null;
+  if (input.template_id && !template) fail(404, 'Template unavailable');
+  const tomorrow = new Date();
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  tomorrow.setUTCHours(0, 0, 0, 0);
+  const row = checked(await db.from('scheduled_reports').insert({
+    organisation_id: org, device_id: company.device_id, company_id: input.company_id, created_by: actor.id,
+    name: input.name, run_every_days: input.run_every_days, lookback_days: input.lookback_days,
+    next_run_at: tomorrow.toISOString(), parameters: { voucher_type: input.voucher_type, ...(template ? { report: template.specification } : {}) },
+  }).select('id,next_run_at').single());
+  return c.json({ data: row }, 201);
+});
+api.delete('/organisations/:org/schedules/:id', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  checked(await db.from('scheduled_reports').delete().eq('organisation_id', org).eq('id', identifier.parse(c.req.param('id'))));
+  return c.body(null, 204);
+});
+
+
+api.post('/profile', async (c) => {
+  const { actor, db } = c.var;
+  if (actor.scopes) fail(403, 'Access denied');
+  const { display_name } = z.object({ display_name: label }).strict().parse(await c.req.json());
+  checked(await db.from('profiles').upsert({ user_id: actor.id, display_name, updated_at: new Date().toISOString() }));
+  return c.json({ display_name });
+});
+api.delete('/profile', async (c) => {
+  const { actor, db } = c.var;
+  if (actor.scopes || c.req.query('confirm') !== 'delete-account') fail(403, 'Account deletion requires confirmation');
+  if (!checked(await db.rpc('delete_tally_account', { p_user: actor.id }))) fail(404, 'Account unavailable');
+  return c.body(null, 204);
+});
+api.delete('/organisations/:org', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  const { name } = z.object({ name: label }).strict().parse(await c.req.json());
+  const deleted = checked(await db.from('organisations').delete().eq('id', org).eq('name', name).select('id'));
+  if (!deleted?.length) fail(409, 'Organisation name did not match');
+  return c.body(null, 204);
+});
+api.get('/organisations/:org/activity', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  return c.json({ data: checked(await db.from('audit_logs').select('id,action,actor,created_at')
+    .eq('organisation_id', org).order('created_at', { ascending: false }).limit(100)) });
+});
+api.get('/organisations/:org/support', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  return c.json({ data: checked(await db.from('support_tickets').select('id,subject,status,created_at')
+    .eq('organisation_id', org).order('created_at', { ascending: false }).limit(100)) });
+});
+api.post('/organisations/:org/support', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.param('org'));
+  await membership(db, actor, org, undefined, true);
+  const input = z.object({ subject: label, description: z.string().trim().min(1).max(4000) }).strict().parse(await c.req.json());
+  const row = checked(await db.from('support_tickets').insert({ ...input, organisation_id: org, created_by: actor.id }).select('id,status').single());
+  return c.json({ data: row }, 201);
+});
+api.get('/announcements', async (c) => {
+  if (c.var.actor.scopes) fail(403, 'Access denied');
+  const now = new Date().toISOString();
+  return c.json({ data: checked(await c.var.db.from('system_announcements').select('id,title,message,starts_at')
+    .lte('starts_at', now).gt('ends_at', now).order('starts_at', { ascending: false }).limit(25)) });
+});
+api.get('/admin/support', async (c) => {
+  if (!(await platformAdmin(c.var.db, c.var.actor))) fail(403, 'Access denied');
+  return c.json({ data: checked(await c.var.db.from('support_tickets').select('id,subject,description,status,created_at')
+    .order('created_at', { ascending: false }).limit(100)) });
+});
+api.post('/admin/support/:id', async (c) => {
+  if (!(await platformAdmin(c.var.db, c.var.actor))) fail(403, 'Access denied');
+  const { status } = z.object({ status: z.enum(['open','in_progress','resolved']) }).strict().parse(await c.req.json());
+  checked(await c.var.db.from('support_tickets').update({ status }).eq('id', identifier.parse(c.req.param('id'))));
+  return c.body(null, 204);
+});
+api.post('/admin/announcements', async (c) => {
+  if (!(await platformAdmin(c.var.db, c.var.actor))) fail(403, 'Access denied');
+  const announcement = z.object({ title: label, message: z.string().trim().min(1).max(2000) }).strict().parse(await c.req.json());
+  const row = checked(await c.var.db.from('system_announcements').insert(announcement).select('id').single());
+  return c.json({ data: row }, 201);
+});
+api.get('/admin/operations', async (c) => {
+  if (!(await platformAdmin(c.var.db, c.var.actor))) fail(403, 'Access denied');
+  const db = c.var.db;
+  const [jobs, devices, files, settings] = await Promise.all([
+    db.from('extraction_jobs').select('id,organisation_id,status,attempts,created_at').order('created_at', { ascending: false }).limit(50),
+    db.from('devices').select('id', { count: 'exact', head: true }).is('revoked_at', null),
+    db.from('export_files').select('job_id', { count: 'exact', head: true }).gt('expires_at', new Date().toISOString()),
+    db.from('platform_settings').select('export_retention_hours').eq('id', true).single(),
+  ]);
+  checked(devices);
+  checked(files);
+  return c.json({ data: { jobs: checked(jobs), active_devices: devices.count, retained_exports: files.count, settings: checked(settings) } });
+});
+api.post('/admin/settings', async (c) => {
+  if (!(await platformAdmin(c.var.db, c.var.actor))) fail(403, 'Access denied');
+  const settings = z.object({ export_retention_hours: z.number().int().min(1).max(168) }).strict().parse(await c.req.json());
+  checked(await c.var.db.from('platform_settings').update(settings).eq('id', true));
+  return c.body(null, 204);
+});
+api.post('/admin/software-versions', async (c) => {
+  if (!(await platformAdmin(c.var.db, c.var.actor))) fail(403, 'Access denied');
+  const release = z.object({
+    version: z.string().regex(/^\d+\.\d+\.\d+$/u).max(30),
+    url: z.url({ protocol: /^https$/u }).max(1000),
+  }).strict().parse(await c.req.json());
+  checked(await c.var.db.from('software_versions').upsert({ ...release, published_at: new Date().toISOString() }));
+  return c.body(null, 204);
+});
+
+
+export async function cleanup(env: Env) {
+  const db = database(env);
+  const now = new Date().toISOString();
+  checked(await db.rpc('run_tally_schedules'));
+  const orphaned = checked(await db.rpc('find_orphan_tally_exports')) as { object_path: string }[];
+  if (orphaned.length) checked(await db.storage.from('tally-exports').remove(orphaned.map((file) => file.object_path)));
+  const files = checked(await db.from('export_files').select('job_id,object_path').lte('expires_at', now).limit(100));
+  if (files?.length) {
+    checked(await db.storage.from('tally-exports').remove(files.map((file) => file.object_path)));
+    checked(await db.from('export_files').delete().in('job_id', files.map((file) => file.job_id)));
+  }
+  checked(await db.from('extraction_jobs').update({ status: 'expired', lease_id: null, lease_expires_at: null })
+    .lte('expires_at', now).in('status', ['pending','claimed','processing','uploading']));
+  checked(await db.from('activation_codes').delete().lte('expires_at', now));
+  checked(await db.from('team_invitations').delete().lte('expires_at', now));
+  checked(await db.from('usage_logs').delete().lt('window_at', new Date(Date.now() - 86400000).toISOString()));
+}
+
+export default { fetch: app.fetch, scheduled: (_event: unknown, env: Env) => cleanup(env) };
