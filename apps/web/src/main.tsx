@@ -17,6 +17,7 @@ const auth = url && anon ? createClient(url, anon).auth : null;
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 const JobStatusChart = lazy(() => import('./JobStatusChart.tsx'));
 const SyncedReceipts = lazy(() => import('./SyncedReceipts.tsx'));
+const ReceiptEntry = lazy(() => import('./ReceiptEntry.tsx'));
 const PlatformWorkspaces = lazy(() => import('./PlatformWorkspaces.tsx'));
 const nav = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -375,11 +376,21 @@ function Dashboard({ session }: { session: Session }) {
             })}>Revoke</button>}</li>)}</ul> : <p>No devices paired.</p>}
       </Panel>}
       {selected && page === 'companies' && <Panel title="Authorised companies">
-        {companies.isLoading ? <p>Loading companies...</p> : companies.data?.data.length ? <ul className="records">
-          {companies.data.data.filter((company) => searchMatch(company.name)).map((company) => <li key={company.id}><Building2 size={18} /><strong>{company.name}</strong></li>)}</ul> :
+        {companies.isLoading ? <p>Loading companies...</p> : companies.data?.data.length ? <div className="table-scroll">
+          <table><thead><tr><th scope="col">Company</th><th scope="col">Company ID</th><th scope="col">Connector ID</th></tr></thead>
+            <tbody>{companies.data.data.filter((company) => searchMatch(company.name))
+              .sort((first, second) => first.name.localeCompare(second.name))
+              .map((company) => <tr key={company.id}><td>{company.name}</td><td>{company.id}</td><td>{company.device_id}</td></tr>)}</tbody>
+          </table>
+        </div> :
           <p>Open a company in TallyPrime and authorise it in the paired connector.</p>}
       </Panel>}
       {selected && page === 'data' && <>
+        <Panel title="Visual receipt entry">
+          <Suspense fallback={<p role="status">Loading receipt entry...</p>}>
+            <ReceiptEntry key={orgId} companies={companies.data?.data ?? []} />
+          </Suspense>
+        </Panel>
         <Panel title="Synced receipts">
           {viewedWorkbook ? <>
             <p>{companyLabel(viewedWorkbook.company_id)} · Export requested {formatDate(viewedWorkbook.created_at)}</p>

@@ -1,5 +1,13 @@
 # Live TallyPrime validation
 
+## Cloud-hosted TallyPrime
+
+- **Windows cloud VM with installation access.** Install Tally Connector inside the remote Windows session. In TallyPrime, enable its HTTP server and open the company. In the connector, use Tally host `127.0.0.1` and the configured Tally HTTP port (usually `9000`).
+- **Private VPN or LAN access.** Run the connector on a Windows PC that can reach the cloud VM. Set **Tally host** to the VM's private IP or internal DNS name and **Port** to the configured Tally HTTP port. Restrict access to the port to the connector machine. Tally uses HTTP on this leg, so keep it inside the VM or the private network.
+- **Managed hosting.** Ask the provider whether it allows the connector to run inside the hosted session or offers an approved private route to Tally's XML endpoint. An RDP address alone cannot be used as the Tally host. If the provider offers only a separate integration API, its protocol and authentication must be supported before it can be used.
+
+Keep **Cloud API origin** set to the Tally Workspace URL. Save the settings, click **Test & discover**, pair the device using a workspace activation code, then select the company and click **Authorise selected**. Run a small dashboard export and compare it with the same period in TallyPrime. Leave TallyPrime and the connector running in the hosted Windows session to service sync jobs.
+
 1. Open an authorized test company in TallyPrime. Enable the Tally HTTP server and confirm its configured port. Record the TallyPrime release and enabled accounting features. Keep the server on loopback when both programs run on the same machine. For LAN use, restrict firewall access to the authorized machine.
 2. Run `npm.cmd run tally -- companies`. The list should match loaded companies. For an alternate host or port, pass `--host HOST --port PORT`.
 3. Pick a period within a single financial year with single-currency receipts. Include several postings per receipt, an optional voucher and a cancelled voucher. Run the example below using that company and period. If the receipt voucher type has a custom name, pass `--receipt-type "Type name"`. The CLI compares the exact name.
