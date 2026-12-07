@@ -265,6 +265,15 @@ export class TallyClient {
 
   async dataset(name: string, dataset: Dataset, dates?: DateRange, voucherType?: string, ledger?: string) {
     const selection = await this.companySelection(name);
+    if (dataset === 'customer-ledgers') {
+      const id = 'Tally SaaS Customer Ledgers';
+      const tdl = '<TDL><TDLMESSAGE>' +
+        `<COLLECTION NAME="${id}"><TYPE>Ledger</TYPE><FETCH>*</FETCH><FILTER>IsCustomerLedger</FILTER></COLLECTION>` +
+        '<SYSTEM TYPE="Formulae" NAME="IsCustomerLedger">$Parent = "Sundry Debtors"</SYSTEM></TDLMESSAGE></TDL>';
+      const data = responseRecords(await this.send(envelope('Collection', id, selection, tdl)), 'LEDGER')
+        .filter((row) => value(row.PARENT).toLowerCase() === 'sundry debtors');
+      return { company: name, dataset, data, accounting_status: 'unreconciled' };
+    }
     if (Object.hasOwn(collectionForDataset, dataset)) {
       const collection = collectionForDataset[dataset as keyof typeof collectionForDataset];
       const data = responseRecords(await this.send(collectionRequest(collection, selection)), collection.toUpperCase());

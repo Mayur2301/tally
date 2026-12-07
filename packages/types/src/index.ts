@@ -53,7 +53,7 @@ export interface NativeReceiptTotals {
 }
 
 export const datasets = [
-  'ledgers','ledger-groups','vouchers','sales','purchases','receipts','payments','contra','journals',
+  'ledgers','customer-ledgers','ledger-groups','vouchers','sales','purchases','receipts','payments','contra','journals',
   'debit-notes','credit-notes','inventory','stock-groups','cost-centres',
   'trial-balance','profit-loss','balance-sheet','receivables','payables',
   'inventory-movements','bill-allocations','bank-transactions','gst-transactions',

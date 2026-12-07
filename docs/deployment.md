@@ -33,6 +33,10 @@ Build the installer with `TALLY_CONNECTOR_DEFAULT_API=https://tally-workspace-pi
 
 The pilot shows **Download connector** inside the dashboard. The download requires a signed-in organisation member approved for the pilot. Each installer part stays behind the Pages function and the browser receives one executable. Sign the installer before distributing it beyond the pilot.
 
+### Public registration on the hosted workspace
+
+Build Pages with `VITE_PILOT_MODE=false` and deploy the Worker with `--keep-vars --var PUBLIC_REGISTRATION:true` to enable self-service registration. Keep `VITE_WORKSPACE_CONNECTOR_DOWNLOAD=true` for downloads by signed-in workspace members. The hosted Supabase project has email confirmation disabled for immediate registration and password sign-in. Its Auth Site URL and allowed confirmation redirect point to the live Pages origin. These Supabase Auth settings are managed in the hosted project.
+
 Provision platform administrators from a trusted database session by inserting the authorised Supabase Auth user UUID into `public.platform_admins`. Existing plan prices are initial configuration values and can be edited by a platform administrator. Payment collection is not configured.
 
 ## Security and accounting validation

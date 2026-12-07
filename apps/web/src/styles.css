@@ -20,3 +20,9 @@ input,select{border:1px solid var(--border);background:var(--surface);color:inhe
   .page-head{align-items:flex-start;flex-direction:column}.org-label,.page-head select{width:100%;max-width:100%}.panel{padding:14px}.export-form>label{flex:1 1 150px}.export-form>label input,.export-form>label select{max-width:100%}.records li div{min-width:0}.inline span{align-self:center}
 }
 @media(max-width:420px){.content{padding:12px}.public main{padding:0 14px}.hero{padding-top:24px}.export-form>label{flex-basis:100%}.report-toggle input{width:auto}.admin-user-list .inline button{width:100%;justify-content:flex-start}.notice{flex-wrap:wrap}}
+.ledger-detail-cell {
+  min-width: 10rem;
+  max-width: 24rem;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}

@@ -18,6 +18,7 @@ const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false 
 const JobStatusChart = lazy(() => import('./JobStatusChart.tsx'));
 const SyncedReceipts = lazy(() => import('./SyncedReceipts.tsx'));
 const ReceiptEntry = lazy(() => import('./ReceiptEntry.tsx'));
+import CustomerLedgers from './CustomerLedgers.tsx';
 const PlatformWorkspaces = lazy(() => import('./PlatformWorkspaces.tsx'));
 const nav = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -45,7 +46,7 @@ const dataOptions = [
 ] as const;
 type Organisation = { role: string; organisations: { id: string; name: string } };
 type Company = { id: string; name: string; device_id: string };
-type Job = { id: string; company_id: string; status: string; created_at: string; attempts: number; output_format?: string };
+type Job = { id: string; company_id: string; status: string; created_at: string; attempts: number; output_format?: string; dataset?: string };
 type Device = { id: string; name: string; last_seen_at: string | null; revoked_at: string | null };
 type ApiKey = { id: string; label: string; scopes: string[]; expires_at: string; revoked_at: string | null };
 type Plan = { id: string; company_limit: number; device_limit: number; monthly_exports: number; api_access: boolean; monthly_price_minor: number; currency: string };
@@ -116,7 +117,9 @@ function Landing() {
     setBusy(true); setMessage('');
     const credentials = { email: String(data.get('email')), password: String(data.get('password')) };
     try {
-      const { data: result, error } = register ? await auth.signUp(credentials) : await auth.signInWithPassword(credentials);
+      const { data: result, error } = register
+        ? await auth.signUp({ ...credentials, options: { emailRedirectTo: window.location.origin + '/' } })
+        : await auth.signInWithPassword(credentials);
       if (error) throw error;
       if (!result.session) setMessage('Check your email to finish creating your account.');
     } catch (error) { setMessage(errorText(error)); }
@@ -386,6 +389,15 @@ function Dashboard({ session }: { session: Session }) {
           <p>Open a company in TallyPrime and authorise it in the paired connector.</p>}
       </Panel>}
       {selected && page === 'data' && <>
+        <Panel title="Customer ledgers">
+          <CustomerLedgers key={orgId} companies={companies.data?.data ?? []} jobs={jobs.data?.data ?? []}
+            getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url}
+            sync={onSubmit(async (data) => {
+              const query = new URLSearchParams({ organisation_id: orgId!, company_id: String(data.get('company')) });
+              await api(session, '/customer-ledgers?' + query, { headers: { 'Idempotency-Key': crypto.randomUUID() } });
+              await jobs.refetch();
+            })} busy={busy} />
+        </Panel>
         <Panel title="Visual receipt entry">
           <Suspense fallback={<p role="status">Loading receipt entry...</p>}>
             <ReceiptEntry key={orgId} companies={companies.data?.data ?? []} />

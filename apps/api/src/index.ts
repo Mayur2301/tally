@@ -8,7 +8,11 @@ import { datasets } from '../../../packages/types/src/index.ts';
 import { openapi } from './openapi.ts';
 import { companyName, periodSchema, reportSchema } from '../../../packages/validation/src/index.ts';
 
-type Env = { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string; WEB_ORIGIN: string; PILOT_ALLOWED_USER_IDS?: string };
+type Env = { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string; WEB_ORIGIN: string; PILOT_ALLOWED_USER_IDS?: string; PUBLIC_REGISTRATION?: string };
+
+function pilotAllowedUsers(env: Env) {
+  return env.PUBLIC_REGISTRATION === 'true' ? undefined : env.PILOT_ALLOWED_USER_IDS?.split(',').map((value) => value.trim());
+}
 type Db = SupabaseClient;
 type Actor = { id: string; organisation?: string; device?: string; scopes?: string[] };
 type Variables = { db: Db; actor: Actor };
@@ -145,8 +149,8 @@ api.use('*', async (c, next) => {
   } else {
     const { data, error } = await db.auth.getUser(token);
     if (error || !data.user) fail(401, 'Invalid session');
-    if (c.env.PILOT_ALLOWED_USER_IDS !== undefined &&
-        !c.env.PILOT_ALLOWED_USER_IDS.split(',').map((value) => value.trim()).includes(data.user.id)) {
+    const allowedUsers = pilotAllowedUsers(c.env);
+    if (allowedUsers && !allowedUsers.includes(data.user.id)) {
       const approval = checked(await db.from('pilot_workspace_access').select('user_id').eq('user_id', data.user.id).maybeSingle());
       if (!approval) fail(403, 'This pilot is limited to approved accounts');
     }
@@ -332,7 +336,7 @@ async function queueDataset(c: Context<{ Bindings: Env; Variables: Variables }>,
   const organisation = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
   const company = identifier.parse(c.req.query('company_id'));
   const key = z.string().min(8).max(128).parse(c.req.header('Idempotency-Key'));
-  const master = ['ledgers','ledger-groups','inventory','stock-groups','cost-centres'].includes(dataset);
+  const master = ['ledgers','customer-ledgers','ledger-groups','inventory','stock-groups','cost-centres'].includes(dataset);
   const period = master ? undefined : periodSchema.parse({ from: c.req.query('from'), to: c.req.query('to') });
   const type = companyName.optional().parse(c.req.query('voucher_type'));
   const ledger = dataset === 'bank-transactions' || dataset === 'gst-transactions' ? companyName.parse(c.req.query('ledger')) : undefined;
@@ -376,6 +380,7 @@ api.get('/jobs', async (c) => {
     .range(page.offset, page.offset + page.limit - 1));
   return c.json({ data: rows?.map(({ parameters, ...job }) => ({
     ...job,
+    dataset: parameters?.dataset ?? null,
     output_format: parameters?.dataset ? 'json' : parameters?.format ?? 'xlsx',
   })) ?? [], pagination: page });
 });
@@ -522,7 +527,7 @@ api.get('/admin/users', async (c) => {
     .select('user_id,role,organisations(id,name,subscriptions(plan_id,complimentary,device_limit_override))').in('user_id', ids)) ?? [] : [];
   const approvals = new Set(ids.length ? (checked(await db.from('pilot_workspace_access').select('user_id').in('user_id', ids)) ?? [])
     .map(({ user_id }) => user_id) : []);
-  const configured = c.env.PILOT_ALLOWED_USER_IDS?.split(',').map((value) => value.trim());
+  const configured = pilotAllowedUsers(c.env);
   return c.json({
     data: result.users.map((user) => ({
       id: user.id, email: user.email ?? null, confirmed: !!user.email_confirmed_at, last_sign_in_at: user.last_sign_in_at ?? null,
@@ -538,7 +543,7 @@ api.post('/admin/users/:id/pilot-access', async (c) => {
   if (!(await platformAdmin(db, actor))) fail(403, 'Access denied');
   const id = identifier.parse(c.req.param('id'));
   const { allowed } = z.object({ allowed: z.boolean() }).strict().parse(await c.req.json());
-  const configured = c.env.PILOT_ALLOWED_USER_IDS?.split(',').map((value) => value.trim());
+  const configured = pilotAllowedUsers(c.env);
   if (!configured || configured.includes(id)) fail(409, 'Access for this account is configured by deployment');
   if (allowed) checked(await db.from('pilot_workspace_access').upsert({ user_id: id, approved_by: actor.id }));
   else checked(await db.from('pilot_workspace_access').delete().eq('user_id', id));
