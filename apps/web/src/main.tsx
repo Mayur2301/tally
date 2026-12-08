@@ -1,7 +1,7 @@
 ﻿import { createClient } from '@supabase/supabase-js';
 import type { Session } from '@supabase/supabase-js';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowDownToLine, Bell, Building2, ChevronRight, CircleHelp, Database, Eye, EyeOff, FileSpreadsheet, KeyRound, LayoutDashboard, LogOut, Menu, Monitor, Moon, Search, Settings2, Sun, Users, Wallet, X } from 'lucide-react';
+import { Activity, ArrowDownToLine, Bell, Building2, ChevronRight, CircleHelp, Database, Eye, EyeOff, FileSpreadsheet, KeyRound, LayoutDashboard, ListTree, LogOut, Menu, Monitor, Moon, Search, Settings2, Sun, Users, Wallet, X } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -19,6 +19,7 @@ const JobStatusChart = lazy(() => import('./JobStatusChart.tsx'));
 const SyncedReceipts = lazy(() => import('./SyncedReceipts.tsx'));
 const ReceiptEntry = lazy(() => import('./ReceiptEntry.tsx'));
 const CloudSnapshots = lazy(() => import('./CloudSnapshots.tsx'));
+const CompanyWhiteboard = lazy(() => import('./CompanyWhiteboard.tsx'));
 import CustomerLedgers from './CustomerLedgers.tsx';
 const PlatformWorkspaces = lazy(() => import('./PlatformWorkspaces.tsx'));
 const nav = [
@@ -26,6 +27,7 @@ const nav = [
   { id: 'devices', label: 'Connected devices', icon: Monitor },
   { id: 'companies', label: 'Tally companies', icon: Building2 },
   { id: 'data', label: 'Data explorer', icon: Database },
+  { id: 'whiteboard', label: 'Company whiteboard', icon: ListTree },
   { id: 'exports', label: 'Excel exports', icon: FileSpreadsheet },
   { id: 'schedules', label: 'Scheduled reports', icon: Activity },
   { id: 'keys', label: 'API keys', icon: KeyRound },
@@ -37,7 +39,7 @@ const nav = [
 ] as const;
 type Page = typeof nav[number]['id'];
 const navigationGroups: { label: string; pages: Page[] }[] = [
-  { label: 'Workspace', pages: ['overview', 'devices', 'companies', 'data'] },
+  { label: 'Workspace', pages: ['overview', 'devices', 'companies', 'data', 'whiteboard'] },
   { label: 'Reporting', pages: ['exports', 'schedules', 'keys'] },
   { label: 'Management', pages: ['team', 'billing', 'activity', 'settings', 'admin'] },
 ];
@@ -393,7 +395,7 @@ function Dashboard({ session }: { session: Session }) {
       </div>
       <nav aria-label="Workspace">{navigationGroups.map(({ label, pages }) => {
         const items = nav.filter(({ id }) => pages.includes(id) &&
-          (id === 'admin' ? profile.data?.platform_admin : isOwner || !['devices', 'keys', 'team', 'schedules'].includes(id)));
+          (id === 'admin' ? profile.data?.platform_admin : isOwner || !['devices', 'keys', 'team', 'schedules', 'whiteboard'].includes(id)));
         return items.length > 0 && <div key={label} className="navigation-group">
           <p className="navigation-label">{label}</p>
           {items.map(({ id, label, icon: Icon }) => <button key={id} className={id === page ? 'nav-active' : ''}
@@ -463,6 +465,20 @@ function Dashboard({ session }: { session: Session }) {
         </div> :
           <p>Open a company in TallyPrime and authorise it in the paired connector.</p>}
       </Panel>}
+      {selected && isOwner && page === 'whiteboard' && <Suspense fallback={<p role="status">Loading company whiteboard...</p>}>
+        <CompanyWhiteboard key={orgId} scope={orgId!} companies={companies.data?.data ?? []} busy={busy}
+          list={async (company, offset) => (await api<List<Job>>(session,
+            '/jobs' + orgQuery + '&dataset=source-snapshot&company_id=' + encodeURIComponent(company) + '&limit=100&offset=' + offset)).data}
+          getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url}
+          capture={onSubmit(async (data) => {
+            await api(session, '/source-snapshots', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() },
+              body: JSON.stringify({ organisation_id: orgId, company_id: data.get('company'), collection: data.get('collection'),
+                ...(data.get('collection') === 'vouchers' && { period: { from: data.get('from'), to: data.get('to') } }),
+              }),
+            });
+            await cache.invalidateQueries({ queryKey: ['whiteboard-snapshots', orgId] });
+          })} />
+      </Suspense>}
       {selected && page === 'data' && <>
         {isOwner && <Panel title="Cloud source snapshots"><Suspense fallback={<p role="status">Loading snapshots...</p>}>
           <CloudSnapshots key={orgId} companies={companies.data?.data ?? []}

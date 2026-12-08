@@ -157,3 +157,74 @@ input,select{border:1px solid var(--border);background:var(--surface);color:inhe
   accent-color: var(--blue);
   margin: 13px 0 20px;
 }
+.company-whiteboard > p { color: var(--muted); }
+.whiteboard-toolbar {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 16px 0;
+}
+.whiteboard-toolbar p { align-self: center; color: var(--muted); }
+.whiteboard-canvas {
+  display: grid;
+  grid-template-columns: minmax(136px, .85fr) 16px minmax(150px, 1fr) 16px minmax(182px, 1.25fr) 16px minmax(200px, 1.5fr);
+  gap: 9px;
+  align-items: start;
+  min-height: 470px;
+  overflow: auto;
+  padding: 15px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background-color: var(--surface);
+  background-image: radial-gradient(var(--border) 1px, transparent 1px);
+  background-size: 17px 17px;
+}
+.whiteboard-connector { color: var(--muted); margin-top: 17px; }
+.whiteboard-lane {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface);
+  box-shadow: 0 3px 10px rgb(16 32 64 / 6%);
+}
+.whiteboard-lane h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  padding: 11px;
+  border-bottom: 1px solid var(--border);
+  color: var(--blue);
+  font-size: 13px;
+}
+.whiteboard-lane-content {
+  display: grid;
+  gap: 6px;
+  max-height: min(520px, 66vh);
+  overflow: auto;
+  padding: 9px;
+  font-size: 13px;
+}
+.whiteboard-lane-content > button {
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.whiteboard-lane-content > button:hover,
+.whiteboard-lane-content > button[aria-pressed="true"] {
+  background: var(--soft);
+  color: var(--blue);
+}
+.whiteboard-lane-content small { display: block; color: var(--muted); }
+.whiteboard-lane-content p, .whiteboard-field dt { color: var(--muted); }
+.whiteboard-field, .whiteboard-branch { border-bottom: 1px solid var(--border); padding: 4px 0; overflow-wrap: anywhere; }
+.whiteboard-branch dd { border-left: 1px solid var(--border); padding-left: 8px; }
+.whiteboard-field dd { margin: 2px 0 0; white-space: pre-line; }
+@media (max-width: 780px) {
+  .whiteboard-canvas { grid-template-columns: minmax(0, 1fr); min-height: 0; padding: 10px; }
+  .whiteboard-connector { justify-self: center; margin: 0; transform: rotate(90deg); }
+  .whiteboard-lane-content { max-height: 260px; }
+}

@@ -421,7 +421,12 @@ api.get('/jobs', async (c) => {
   const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
   const role = await membership(db, actor, org, 'exports:read');
   const page = pagination.parse({ limit: c.req.query('limit'), offset: c.req.query('offset') });
+  const company = identifier.optional().parse(c.req.query('company_id'));
+  const sourceOnly = c.req.query('dataset') === 'source-snapshot';
+  if (sourceOnly && role !== 'owner') fail(403, 'Workspace owner access required');
   let query = db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts,parameters').eq('organisation_id', org);
+  if (company) query = query.eq('company_id', company);
+  if (sourceOnly) query = query.eq('parameters->>dataset', 'source-snapshot');
   if (role === 'member') {
     const grants = checked(await db.from('company_permissions').select('company_id').eq('user_id', actor.id));
     if (!grants?.length) return c.json({ data: [], pagination: page });
