@@ -59,3 +59,20 @@ export const datasets = [
   'inventory-movements','bill-allocations','bank-transactions','gst-transactions',
 ] as const;
 export type Dataset = (typeof datasets)[number];
+
+export const sourceCollections = {
+  company: 'Company',
+  ledgers: 'Ledger',
+  groups: 'Group',
+  'voucher-types': 'VoucherType',
+  'stock-items': 'StockItem',
+  'stock-groups': 'StockGroup',
+  'stock-categories': 'StockCategory',
+  units: 'Unit',
+  godowns: 'Godown',
+  'cost-centres': 'CostCentre',
+  'cost-categories': 'CostCategory',
+  currencies: 'Currency',
+  vouchers: 'Voucher',
+} as const;
+export type SourceCollection = keyof typeof sourceCollections;

@@ -63,6 +63,10 @@ export const openapi = {
   } },
   paths: {
     ...datasetRoutes,
+    '/source-snapshots': { post: route('Queue a raw source snapshot as a workspace owner', 202, {
+      parameters: [keyHeader], body: object({ organisation_id: uuid, company_id: uuid, collection: text, period },
+        ['organisation_id', 'company_id', 'collection']), result: object({ job_id: uuid }),
+    }) },
     '/outstanding': { get: route('Queue an outstanding bills dataset', 202, { parameters: [...datasetParams,
       { name: 'kind', in: 'query', schema: { enum: ['receivables','payables'] } }], result: queued }) },
     '/organisations': {
@@ -156,6 +160,9 @@ export const openapi = {
     '/connector/activate': { post: route('Exchange a one-time code for a device credential', 201, { auth: 'anonymous', body: object({ code: text, name: text }), result: object({ id: uuid, credential: text }) }) },
     '/connector/companies': { post: route('Replace the authorised company list', 204, { ...device, body: object({ names: { type: 'array', items: text } }) }) },
     '/connector/poll': { post: route('Record heartbeat and claim an available job', 200, { ...device, result: object({ job: { type: ['object','null'] }, poll_after_seconds: { type: 'integer' } }) }) },
+    '/connector/source-health': { post: route('Report the result of testing the Tally XML connection', 204, { ...device, body: object({
+      tally_status: { enum: ['reachable', 'no-company', 'unreachable', 'invalid-response'] }, connector_version: text,
+    }) }) },
     '/connector/heartbeat': { post: route('Record heartbeat', 204, device) },
     '/connector/logout': { post: route('Revoke the current device', 204, device) },
     '/connector/jobs/{id}/claim': { post: route('Claim a specified job', 200, { ...device, parameters: [jobId], result: object({ job: { type: 'object' } }) }) },

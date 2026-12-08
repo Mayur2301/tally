@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Connector, ConnectorState, Settings } from '../contract.ts';
+import { sourceCollections, type SourceCollection } from '../../../../packages/types/src/index.ts';
+import ArchiveBrowser from './ArchiveBrowser.tsx';
 import './style.css';
 
 declare global { interface Window { connector: Connector } }
@@ -15,6 +17,7 @@ function App() {
   const [code, setCode] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [collection, setCollection] = useState<SourceCollection>('ledgers');
   useEffect(() => {
     void connector.state().then((data) => {
       setState(data); setSettings(data.settings); setSelected(data.authorisedCompanies);
@@ -87,6 +90,29 @@ function App() {
       </div>
       <button disabled={busy || !companies.length}>Save Excel workbook</button>
     </form></section>
+    <section><h2>Local source archive</h2>
+      <p className="muted">Save raw Tally data to a local SQLite file. Choose the same file to resume.</p>
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        const data = new FormData(event.currentTarget);
+        void run(() => connector.archive({ company: String(data.get('company')), collection,
+          period: collection === 'vouchers' ? { from: String(data.get('from')), to: String(data.get('to')) } : undefined,
+          refresh: data.has('refresh'),
+        }));
+      }}>
+        <fieldset disabled={busy}><legend>Source</legend>
+          <label>Company<select name="company" required defaultValue=""><option value="">Select a discovered company</option>
+            {companies.map((company, index) => <option key={company + index}>{company}</option>)}</select></label>
+          <label>Collection<select value={collection} onChange={(event) => setCollection(event.target.value as SourceCollection)}>
+            {Object.keys(sourceCollections).map((key) => <option key={key} value={key}>{key.replaceAll('-', ' ')}</option>)}</select></label>
+          {collection === 'vouchers' && <div className="row"><label>From<input type="date" name="from" required /></label>
+            <label>To<input type="date" name="to" required /></label></div>}
+          <label className="check"><input type="checkbox" name="refresh" /> Fetch again to capture changes</label>
+          <button disabled={!companies.length}>Save source archive</button>
+        </fieldset>
+      </form>
+    </section>
+    <ArchiveBrowser connector={connector} />
     <p role="status">{busy ? 'Working...' : message}</p>
     <section><h2>Recent activity</h2>{state?.activity.length ? <ul>{state.activity.map((line, index) => <li key={index}>{line}</li>)}</ul> : <p className="muted">No activity yet.</p>}</section>
   </main>;

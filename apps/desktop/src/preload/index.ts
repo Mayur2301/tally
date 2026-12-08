@@ -9,6 +9,10 @@ const connector: Connector = {
   authorise: (names) => ipcRenderer.invoke('connector:authorise', names),
   sync: () => ipcRenderer.invoke('connector:sync'),
   export: (input) => ipcRenderer.invoke('connector:export', input),
+  archive: (input) => ipcRenderer.invoke('connector:archive', input),
+  openArchive: () => ipcRenderer.invoke('connector:openArchive'),
+  archiveBatches: (after) => ipcRenderer.invoke('connector:archiveBatches', after),
+  archiveRecords: (input) => ipcRenderer.invoke('connector:archiveRecords', input),
   logout: () => ipcRenderer.invoke('connector:logout'),
 };
 contextBridge.exposeInMainWorld('connector', connector);

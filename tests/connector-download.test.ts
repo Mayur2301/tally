@@ -26,6 +26,7 @@ test('connector installer parts are private and a member gets one complete insta
   assert.equal((await get('/connector-download')).status, 401);
   assert.equal((await get('/connector-download', 'Bearer outsider')).status, 403);
   const response = await get('/connector-download', 'Bearer member');
+  assert.equal(response.headers.get('X-Installer-Size'), '5');
   assert.equal(response.headers.get('Content-Disposition'), 'attachment; filename="TallyConnector-Setup-1.0.0.exe"');
   assert.equal(await response.text(), 'abcde');
 });

@@ -1,0 +1,240 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useState, type FormEvent } from 'react';
+import { sourceCollections, type SourceCollection } from '../../../packages/types/src/index.ts';
+import { sourceText, transactionLines, transactionSections, voucherSummary, type TransactionSection } from '../../../packages/tally-engine/src/inspection.ts';
+import BankStatementReview from './BankStatementReview.tsx';
+import GstReview from './GstReview.tsx';
+import InventoryOrderReview from './InventoryOrderReview.tsx';
+import StockValueReview from './StockValueReview.tsx';
+
+type SnapshotJob = { id: string; company_id: string; collection?: SourceCollection; status: string; created_at: string };
+
+const collectionLabel = (key: string) => key === 'company' ? 'Company details' : key.replaceAll('-', ' ');
+const fieldLabels: Record<string, string> = {
+  NAME: 'Name', MAILINGNAME: 'Mailing name', STATENAME: 'State', COUNTRYNAME: 'Country',
+  PINCODE: 'Postal code', EMAIL: 'Email', PHONENUMBER: 'Phone', MOBILENUMBER: 'Mobile',
+};
+
+function snapshotFields(record: unknown) {
+  const fields: { path: string; text: string }[] = [];
+  function visit(value: unknown, path: string) {
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+      const text = String(value).trim();
+      if (text) fields.push({ path, text });
+    } else if (Array.isArray(value)) {
+      value.forEach((child, index) => visit(child, `${path} [${index + 1}]`));
+    } else if (value && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value)) {
+        if (key.startsWith('@_')) continue;
+        const name = fieldLabels[key] ?? key.replace(/\.LIST$/u, '').replaceAll('_', ' ');
+        visit(child, key === '#text' ? path : path ? path + ' / ' + name : name);
+      }
+    }
+  }
+  visit(record, '');
+  return fields;
+}
+
+export default function CloudSnapshots({ companies, jobs, submit, getUrl, busy }: {
+  companies: { id: string; name: string }[];
+  jobs: SnapshotJob[];
+  submit: (event: FormEvent<HTMLFormElement>) => void;
+  getUrl: (id: string) => Promise<string>;
+  busy: boolean;
+}) {
+  const [collection, setCollection] = useState<SourceCollection>('ledgers');
+  const [opened, setOpened] = useState<string>();
+  const [page, setPage] = useState(0);
+  const [details, setDetails] = useState<number>();
+  const [voucherType, setVoucherType] = useState('');
+  const [voucherState, setVoucherState] = useState('');
+  const [search, setSearch] = useState('');
+  const [exportSection, setExportSection] = useState<TransactionSection>('Bank allocations');
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
+  const queryClient = useQueryClient();
+  async function loadSnapshot(id: string, signal?: AbortSignal) {
+    const response = await fetch(await getUrl(id), { signal });
+    if (!response.ok) throw new Error('Snapshot is unavailable or has expired.');
+    const payload = await response.json() as { records?: unknown[]; sha256?: string };
+    if (!Array.isArray(payload.records)) throw new Error('Invalid source snapshot');
+    return { records: payload.records, hash: payload.sha256 };
+  }
+  const result = useQuery({
+    queryKey: ['cloud-source-snapshot', opened],
+    enabled: !!opened,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    queryFn: ({ signal }) => loadSnapshot(opened!, signal),
+  });
+  const snapshot = jobs.find(({ id }) => id === opened);
+  const companyName = (id: string) => companies.find((company) => company.id === id)?.name ?? id;
+  const pageSize = 25;
+  const records = result.data?.records ?? [];
+  const vouchers = snapshot?.collection === 'vouchers';
+  const indexed = records.map((record, ordinal) => ({ record, ordinal, summary: voucherSummary(record) }));
+  const types = [...new Set(indexed.map(({ summary }) => summary.type).filter(Boolean))].sort();
+  const term = search.trim().toLowerCase();
+  const matching = indexed.filter(({ record, summary }) => {
+    if (voucherType && voucherType !== summary.type) return false;
+    if (voucherState === 'cancelled' && !summary.cancelled) return false;
+    if (voucherState === 'optional' && !summary.optional) return false;
+    if (voucherState === 'regular' && !summary.regular) return false;
+    if (voucherState === 'unknown' && (summary.regular || summary.optional || summary.cancelled)) return false;
+    const name = record && typeof record === 'object' && 'NAME' in record ? sourceText(record.NAME) : '';
+    return !term || [summary.type, summary.number, summary.date, summary.party, name]
+      .some((value) => value.toLowerCase().includes(term));
+  });
+  const activeRecord = records.length === 1 ? 0 : details;
+  const fields = activeRecord === undefined ? [] : snapshotFields(records[activeRecord]);
+  const sections = activeRecord === undefined || !vouchers ? undefined : transactionLines(records[activeRecord]);
+  function resetPage() { setPage(0); setDetails(undefined); }
+  function inspectRecord(ordinal: number) {
+    setDetails(ordinal);
+    requestAnimationFrame(() => {
+      const detail = document.getElementById('snapshot-record-detail');
+      detail?.focus();
+      detail?.scrollIntoView({ block: 'start' });
+    });
+  }
+
+  async function downloadLines() {
+    if (!snapshot) return;
+    setExporting(true);
+    setExportError('');
+    try {
+      const entries = matching.flatMap(({ record, summary, ordinal }) =>
+        (transactionLines(record).get(exportSection) ?? []).map((line) => ({
+          context: [companyName(snapshot.company_id), String(ordinal + 1), summary.date, summary.type, summary.number,
+            summary.party, line.path],
+          fields: new Map(snapshotFields(line.record).map(({ path, text }) => [path, text])),
+          raw: JSON.stringify(line.record),
+        })));
+      if (!entries.length) {
+        setExportError('No matching source lines were captured for this section.');
+        return;
+      }
+      const fields = [...new Set(entries.flatMap((entry) => [...entry.fields.keys()]))].sort();
+      const { customerLedgerExport } = await import('./customer-ledger-export.ts');
+      const { blob } = await customerLedgerExport('CSV',
+        ['Company', 'Snapshot record', 'Date', 'Voucher type', 'Voucher number', 'Party', 'Source path',
+          ...fields.map((field) => 'Tally / ' + field), 'Raw source data'],
+        entries.map((entry) => [...entry.context, ...fields.map((field) => entry.fields.get(field) ?? ''), entry.raw]));
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = exportSection.toLowerCase().replaceAll(' ', '-') + '.csv';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Unable to export source lines.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  return <>
+    <p>Capture one source collection from an authorised company. The retained snapshot can be viewed while Tally is offline.</p>
+    <form className="export-form" onSubmit={submit}>
+      <label>Company<select name="company" defaultValue="" required>
+        <option value="">Select a company</option>
+        {companies.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+      </select></label>
+      <label>Collection<select name="collection" value={collection} onChange={(event) => setCollection(event.target.value as SourceCollection)}>
+        {Object.keys(sourceCollections).map((key) => <option value={key} key={key}>{collectionLabel(key)}</option>)}
+      </select></label>
+      {collection === 'vouchers' && <>
+        <label>From<input type="date" name="from" required /></label>
+        <label>To<input type="date" name="to" required /></label>
+      </>}
+      <button className="primary" disabled={busy || !companies.length}>Capture snapshot</button>
+    </form>
+    {jobs.length > 0 && <div className="table-scroll"><table>
+      <thead><tr><th scope="col">Company</th><th scope="col">Collection</th><th scope="col">Requested</th><th scope="col">Status</th><th scope="col">View</th></tr></thead>
+      <tbody>{jobs.map((job) => <tr key={job.id}>
+        <td>{companyName(job.company_id)}</td><td>{collectionLabel(job.collection ?? '')}</td><td>{new Date(job.created_at).toLocaleString()}</td><td>{job.status}</td>
+        <td>{job.status === 'completed' && <button type="button" className="secondary" onClick={() => {
+          setOpened(job.id); resetPage(); setVoucherType(''); setVoucherState(''); setSearch(''); setExportError('');
+        }}>Inspect</button>}</td>
+      </tr>)}</tbody>
+    </table></div>}
+    {opened && result.isPending && <p role="status">Loading snapshot...</p>}
+    {result.error && <p role="alert">{result.error.message}</p>}
+    {snapshot && result.data && <>
+      <h3>{companyName(snapshot.company_id)} / {collectionLabel(snapshot.collection ?? '')}</h3>
+      <p>{records.length} {records.length === 1 ? 'record' : 'records'} captured from Tally.</p>
+      {vouchers && opened && <BankStatementReview key={opened} records={records} company={companyName(snapshot.company_id)}
+        newerSnapshots={jobs.filter((job) => job.company_id === snapshot.company_id && job.collection === 'vouchers' &&
+          job.status === 'completed' && Date.parse(job.created_at) > Date.parse(snapshot.created_at))}
+        readSnapshot={async (id) => (await queryClient.fetchQuery({
+          queryKey: ['cloud-source-snapshot', id], gcTime: 0, queryFn: ({ signal }) => loadSnapshot(id, signal),
+        })).records}
+        inspect={inspectRecord} />}
+      {vouchers && opened && <GstReview key={opened} records={records} company={companyName(snapshot.company_id)} inspect={inspectRecord} />}
+      {vouchers && opened && <InventoryOrderReview key={opened} records={records} company={companyName(snapshot.company_id)} inspect={inspectRecord} />}
+      {snapshot.collection === 'stock-items' && <StockValueReview key={opened} records={records} company={companyName(snapshot.company_id)} />}
+      {records.length > 1 && <div className="export-form">
+        <label>{vouchers ? 'Find voucher' : 'Find by name'}<input value={search} onChange={(event) => { setSearch(event.target.value); resetPage(); }} /></label>
+        {vouchers && <>
+          <label>Voucher type<select value={voucherType} onChange={(event) => { setVoucherType(event.target.value); resetPage(); }}>
+            <option value="">All captured types</option>{types.map((type) => <option key={type}>{type}</option>)}
+          </select></label>
+          <label>Status<select value={voucherState} onChange={(event) => { setVoucherState(event.target.value); resetPage(); }}>
+            <option value="">All statuses</option><option value="regular">Regular</option>
+            <option value="optional">Optional</option><option value="cancelled">Cancelled</option><option value="unknown">Status unavailable</option>
+          </select></label>
+        </>}
+      </div>}
+      {vouchers && records.length > 0 && <div className="export-form">
+        <label>Source lines to export<select value={exportSection} onChange={(event) => {
+          setExportSection(event.target.value as TransactionSection); setExportError('');
+        }}>
+          {transactionSections.map((section) => <option key={section}>{section}</option>)}
+        </select></label>
+        <button className="secondary" disabled={!matching.length || exporting} onClick={() => void downloadLines()}>Export matching lines as CSV</button>
+        {exportError && <p role="status">{exportError}</p>}
+      </div>}
+      {records.length > 1 && (matching.length > 0 ? <div className="table-scroll"><table>
+        <thead><tr>{(vouchers ? ['Date', 'Voucher type', 'Voucher number', 'Party', 'Status'] : ['Name']).map((label) =>
+          <th scope="col" key={label}>{label}</th>)}<th scope="col">View</th></tr></thead>
+        <tbody>{matching.slice(page * pageSize, (page + 1) * pageSize).map(({ record, ordinal, summary }) => <tr key={ordinal}>
+          {vouchers ? <>
+            <td>{summary.date}</td><td>{summary.type}</td><td>{summary.number}</td><td>{summary.party}</td>
+            <td>{[summary.cancelled && 'Cancelled', summary.optional && 'Optional'].filter(Boolean).join(', ') || (summary.regular ? 'Regular' : 'Unavailable')}</td>
+          </> : <td>{record && typeof record === 'object' && 'NAME' in record ? sourceText(record.NAME) : ''}</td>}
+          <td><button className="secondary" aria-label={`Inspect record ${ordinal + 1}`} aria-pressed={details === ordinal}
+            onClick={() => setDetails(ordinal)}>Inspect</button></td>
+        </tr>)}</tbody>
+      </table></div> : <p>No records match these filters.</p>)}
+      {activeRecord !== undefined && <div id="snapshot-record-detail" tabIndex={-1}>
+        <h4>Record {activeRecord + 1}</h4>
+        {sections && [...sections].map(([label, lines]) => <details key={label}>
+          <summary>{label} ({lines.length})</summary>
+          <ol>{lines.map((line) => <li key={line.path}><details>
+            <summary>{sourceText(line.record.LEDGERNAME ?? line.record.STOCKITEMNAME ?? line.record.NAME) || line.path}</summary>
+            <p>{line.path}</p>
+            <dl>{snapshotFields(line.record).map(({ path, text }, index) => <div key={index}><dt>{path}</dt><dd>{text}</dd></div>)}</dl>
+          </details></li>)}</ol>
+        </details>)}
+        {fields.length ? <div className="table-scroll"><table>
+          <thead><tr><th scope="col">Field</th><th scope="col">Value</th></tr></thead>
+          <tbody>{fields.map(({ path, text }, index) => <tr key={index}>
+            <th scope="row">{path}</th><td className="ledger-detail-cell">{text}</td>
+          </tr>)}</tbody>
+        </table></div> : <p>This record has no populated fields.</p>}
+        <details><summary>Raw record</summary><pre className="table-scroll">{JSON.stringify(records[activeRecord], null, 2)}</pre></details>
+      </div>}
+      {matching.length > pageSize && <div className="inline">
+        <button className="secondary" disabled={page === 0} onClick={() => { setPage(page - 1); setDetails(undefined); }}>Previous</button>
+        <button className="secondary" disabled={(page + 1) * pageSize >= matching.length}
+          onClick={() => { setPage(page + 1); setDetails(undefined); }}>Next</button>
+      </div>}
+      <details><summary>Snapshot metadata</summary>
+        <p>Accounting reconciliation has not been performed.</p>
+        {result.data.hash && <p className="ledger-detail-cell">SHA-256 {result.data.hash}</p>}
+      </details>
+    </>}
+  </>;
+}

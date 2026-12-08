@@ -1,6 +1,8 @@
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import type { Company, CompanyExtract, Dataset, DateRange, Ledger, Posting, Receipt } from '../../types/src/index.ts';
 import { companyName, decimalText, periodSchema } from '../../validation/src/index.ts';
+import { createHash } from 'node:crypto';
+import { sourceCollections, type SourceCollection } from '../../types/src/index.ts';
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -261,6 +263,52 @@ export class TallyClient {
     const matches = (await this.companies()).filter((item) => item.name === company);
     if (matches.length !== 1) throw new Error('Choose a uniquely named company loaded in Tally');
     return `<SVCURRENTCOMPANY TYPE="String">${escapeXml(company)}</SVCURRENTCOMPANY>`;
+  }
+
+  async sourceSnapshot(company: string, collection: SourceCollection, dates?: DateRange) {
+    if (!Object.hasOwn(sourceCollections, collection)) throw new Error('Unsupported source collection');
+    const type = sourceCollections[collection];
+    const period = collection === 'vouchers' ? periodSchema.parse(dates) : undefined;
+    if (!period && dates) throw new Error('Only voucher snapshots accept a date range');
+    const selection = await this.companySelection(company);
+    const id = 'Tally Workspace Source';
+    const voucherFilter = '<FILTER>WorkspaceVoucherPeriod</FILTER>';
+    const formula = '<SYSTEM TYPE="Formulae" NAME="WorkspaceVoucherPeriod">$Date &gt;= ##SVFromDate AND $Date &lt;= ##SVToDate</SYSTEM>';
+    const companyFilter = '<FILTER>WorkspaceSourceCompany</FILTER>';
+    const companyFormula = '<SYSTEM TYPE="Formulae" NAME="WorkspaceSourceCompany">$Name = ##SVCurrentCompany</SYSTEM>';
+    const tdl = '<TDL><TDLMESSAGE>' +
+      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>*</FETCH>${period ? voucherFilter : collection === 'company' ? companyFilter : ''}</COLLECTION>` +
+      (period ? formula : collection === 'company' ? companyFormula : '') + '</TDLMESSAGE></TDL>';
+    const xml = await this.send(envelope('Collection', id, selection + (period ? dateVariables(period) : ''), tdl));
+    const { body, status } = decodeResponse(xml);
+    const data = object(body?.DATA);
+    if (status !== '1' || !data || !Object.hasOwn(data, 'COLLECTION')) {
+      throw new Error('Tally did not return a successful source collection');
+    }
+    const nodes = object(data.COLLECTION);
+    const tag = type.toUpperCase();
+    if ((nodes && Object.keys(nodes).some((key) => key !== tag && key !== '#text' && !key.startsWith('@_'))) ||
+        (!nodes && value(data.COLLECTION))) {
+      throw new Error('Tally returned an unrecognised source collection layout');
+    }
+    const records = list(nodes?.[tag]).map((record) => {
+      const node = object(record);
+      if (!node) throw new Error('Unsupported source record layout');
+      return node;
+    });
+    if (collection === 'company' &&
+      (records.length !== 1 || value(records[0]?.NAME ?? records[0]?.['@_NAME']) !== company)) {
+      throw new Error('Tally did not verify the requested company identity');
+    }
+    if (period && records.some((record) => {
+      const date = value(record.DATE);
+      return !/^\d{8}$/u.test(date) || date < period.from.replaceAll('-', '') || date > period.to.replaceAll('-', '');
+    })) throw new Error('Tally returned vouchers outside the requested period or without a verifiable date');
+    return {
+      company, collection, period, sourceType: type, records, xml,
+      sha256: createHash('sha256').update(xml, 'utf8').digest('hex'),
+      extractedAt: new Date().toISOString(), mappingVersion: 1, accountingStatus: 'unreconciled' as const,
+    };
   }
 
   async dataset(name: string, dataset: Dataset, dates?: DateRange, voucherType?: string, ledger?: string) {

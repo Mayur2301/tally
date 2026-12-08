@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { TallyClient } from '../../../../packages/tally-engine/src/index.ts';
-import { datasets } from '../../../../packages/types/src/index.ts';
+import { datasets, sourceCollections, type SourceCollection } from '../../../../packages/types/src/index.ts';
 import { receiptCsv } from '../../../../packages/report-engine/src/formats.ts';
 import { previewCustomReport } from '../../../../packages/report-engine/src/custom.ts';
 import { writeWorkbook } from '../../../../packages/report-engine/src/index.ts';
@@ -30,7 +30,9 @@ const persistedSchema = z.object({
 });
 const jobSchema = z.object({ id: z.uuid(), lease_id: z.uuid(), company: companyName,
   parameters: z.object({ period: periodSchema.optional(), voucher_type: companyName.optional(), report: reportSchema.optional(),
-    dataset: z.enum(datasets).optional(), ledger: companyName.optional(), preview: z.boolean().optional(), format: z.enum(['xlsx','csv','json']).optional() }) });
+    dataset: z.enum([...datasets, 'source-snapshot']).optional(), ledger: companyName.optional(), preview: z.boolean().optional(),
+    collection: z.custom<SourceCollection>((value) => typeof value === 'string' && Object.hasOwn(sourceCollections, value)).optional(),
+    format: z.enum(['xlsx','csv','json']).optional() }) });
 const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 declare const __TALLY_CONNECTOR_DEFAULT_API__: string;
 const defaultSettings: Settings = {
@@ -69,6 +71,7 @@ class CloudError extends Error {
 async function request(path: string, body?: unknown, binary?: Uint8Array, lease?: string, contentType = xlsx) {
   if (!stored.settings.api) throw new Error('Enter the cloud API origin');
   const headers = new Headers();
+  if (path === '/poll') headers.set('X-Tally-Source-Snapshots', '1');
   if (path !== '/activate') {
     if (!stored.encrypted || !safeStorage.isEncryptionAvailable()) throw new Error('Device is unpaired');
     headers.set('Authorization', 'Bearer ' + safeStorage.decryptString(Buffer.from(stored.encrypted, 'base64')));
@@ -106,7 +109,12 @@ async function execute(job: z.infer<typeof jobSchema>) {
     const { dataset, period, voucher_type, report, format, ledger, preview } = job.parameters;
     let bytes: Uint8Array;
     let contentType = xlsx;
-    if (dataset) {
+    if (dataset === 'source-snapshot') {
+      const collection = job.parameters.collection;
+      if (!collection) throw new Error('The snapshot job is missing its source collection');
+      bytes = Buffer.from(JSON.stringify(await tally().sourceSnapshot(job.company, collection, period)));
+      contentType = 'application/json';
+    } else if (dataset) {
       const data = await tally().dataset(job.company, dataset, period, voucher_type, ledger);
       bytes = Buffer.from(JSON.stringify(data));
       contentType = 'application/json';
@@ -257,10 +265,19 @@ else {
       return state();
     }, true);
     ipc('discover', async () => {
+      async function report(status: 'reachable' | 'no-company' | 'unreachable' | 'invalid-response') {
+        if (stored.id) await request('/source-health', { tally_status: status, connector_version: app.getVersion() })
+          .catch(() => log('Source test could not be reported to the workspace'));
+      }
       try {
-        return (await tally().companies()).map(({ name }) => name);
+        const companies = (await tally().companies()).map(({ name }) => name);
+        await report(companies.length ? 'reachable' : 'no-company');
+        return companies;
       } catch (error) {
-        if (error instanceof TypeError && error.message === 'fetch failed') {
+        const networkError = (error instanceof TypeError && error.message === 'fetch failed') ||
+          (error instanceof Error && error.name === 'TimeoutError');
+        await report(networkError ? 'unreachable' : 'invalid-response');
+        if (networkError) {
           const { host, port } = stored.settings;
           throw new Error(`Could not reach Tally at ${host}:${port}. Check that TallyPrime or the synthetic server is running, then save the correct host and port.`);
         }
@@ -288,6 +305,49 @@ else {
       await writeWorkbook(await tally().extract(company, period, voucherType), selection.filePath);
       log('Local workbook exported');
       return true;
+    }, true);
+    ipc('archive', async (raw) => {
+      const { company, collection, period, refresh } = z.object({ company: companyName,
+        collection: z.custom<SourceCollection>((value) => typeof value === 'string' && Object.hasOwn(sourceCollections, value)),
+        period: periodSchema.optional(), refresh: z.boolean(),
+      }).strict().parse(raw);
+      const { canceled, filePath } = await dialog.showSaveDialog(window, {
+        defaultPath: 'tally-source.sqlite', filters: [{ name: 'SQLite archive', extensions: ['sqlite'] }],
+      });
+      if (canceled || !filePath) return;
+      const { archiveSource } = await import('../../../../packages/tally-engine/src/archive.ts');
+      const { host, port } = stored.settings;
+      const result = await archiveSource({ client: tally(), company, collection, dates: period,
+        connection: `${host}:${port}`, file: filePath, batchDays: 31, refresh });
+      log(`Local archive contains ${result.records} records for this request (${result.reused} batches reused)`);
+    }, true);
+    let archiveFile: string | undefined;
+    function selectedArchive() {
+      if (!archiveFile) throw new Error('Open a local source archive first');
+      return archiveFile;
+    }
+    ipc('openArchive', async () => {
+      const { canceled, filePaths } = await dialog.showOpenDialog(window, {
+        properties: ['openFile'], filters: [{ name: 'SQLite archive', extensions: ['sqlite'] }],
+      });
+      const file = filePaths[0];
+      if (canceled || !file) return null;
+      const { archiveBatches } = await import('../../../../packages/tally-engine/src/archive-reader.ts');
+      const page = archiveBatches(file);
+      archiveFile = file;
+      return page;
+    }, true);
+    ipc('archiveBatches', async (raw) => {
+      const after = z.number().int().nonnegative().parse(raw);
+      const { archiveBatches } = await import('../../../../packages/tally-engine/src/archive-reader.ts');
+      return archiveBatches(selectedArchive(), { after });
+    }, true);
+    ipc('archiveRecords', async (raw) => {
+      const { snapshot, after, search } = z.object({ snapshot: z.number().int().positive(),
+        after: z.number().int().nonnegative(), search: z.string().max(256),
+      }).strict().parse(raw);
+      const { archiveRecords } = await import('../../../../packages/tally-engine/src/archive-reader.ts');
+      return archiveRecords(selectedArchive(), snapshot, { after, search, limit: 20 });
     }, true);
     ipc('logout', async () => {
       try { await request('/logout'); } catch (error) {

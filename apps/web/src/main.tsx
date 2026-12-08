@@ -1,8 +1,8 @@
 ﻿import { createClient } from '@supabase/supabase-js';
 import type { Session } from '@supabase/supabase-js';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowDownToLine, Bell, Building2, ChevronRight, CircleHelp, Database, Eye, EyeOff, FileSpreadsheet, KeyRound, LayoutDashboard, Menu, Monitor, Moon, Search, Settings2, Sun, Users, Wallet } from 'lucide-react';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { Activity, ArrowDownToLine, Bell, Building2, ChevronRight, CircleHelp, Database, Eye, EyeOff, FileSpreadsheet, KeyRound, LayoutDashboard, LogOut, Menu, Monitor, Moon, Search, Settings2, Sun, Users, Wallet, X } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
@@ -18,6 +18,7 @@ const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false 
 const JobStatusChart = lazy(() => import('./JobStatusChart.tsx'));
 const SyncedReceipts = lazy(() => import('./SyncedReceipts.tsx'));
 const ReceiptEntry = lazy(() => import('./ReceiptEntry.tsx'));
+const CloudSnapshots = lazy(() => import('./CloudSnapshots.tsx'));
 import CustomerLedgers from './CustomerLedgers.tsx';
 const PlatformWorkspaces = lazy(() => import('./PlatformWorkspaces.tsx'));
 const nav = [
@@ -35,6 +36,11 @@ const nav = [
   { id: 'admin', label: 'Platform administration', icon: Settings2 },
 ] as const;
 type Page = typeof nav[number]['id'];
+const navigationGroups: { label: string; pages: Page[] }[] = [
+  { label: 'Workspace', pages: ['overview', 'devices', 'companies', 'data'] },
+  { label: 'Reporting', pages: ['exports', 'schedules', 'keys'] },
+  { label: 'Management', pages: ['team', 'billing', 'activity', 'settings', 'admin'] },
+];
 const dataOptions = [
   ['ledgers','Ledgers'], ['ledger-groups','Ledger groups'], ['vouchers','Day Book'], ['sales','Sales'],
   ['purchases','Purchases'], ['receipts','Receipts'], ['payments','Payments'], ['contra','Contra'],
@@ -46,8 +52,14 @@ const dataOptions = [
 ] as const;
 type Organisation = { role: string; organisations: { id: string; name: string } };
 type Company = { id: string; name: string; device_id: string };
-type Job = { id: string; company_id: string; status: string; created_at: string; attempts: number; output_format?: string; dataset?: string };
-type Device = { id: string; name: string; last_seen_at: string | null; revoked_at: string | null };
+type Job = { id: string; company_id: string; status: string; created_at: string; attempts: number; output_format?: string; dataset?: string;
+  collection?: import('../../../packages/types/src/index.ts').SourceCollection };
+const tallySourceStatus = {
+  reachable: 'Tally XML reachable', 'no-company': 'Tally reachable, no company open',
+  unreachable: 'Tally unreachable', 'invalid-response': 'Tally XML response invalid',
+};
+type Device = { id: string; name: string; last_seen_at: string | null; revoked_at: string | null;
+  tally_status?: keyof typeof tallySourceStatus | null; tally_checked_at?: string | null; connector_version?: string | null };
 type ApiKey = { id: string; label: string; scopes: string[]; expires_at: string; revoked_at: string | null };
 type Plan = { id: string; company_limit: number; device_limit: number; monthly_exports: number; api_access: boolean; monthly_price_minor: number; currency: string };
 type Member = { user_id: string; role: string };
@@ -190,18 +202,49 @@ function Dashboard({ session }: { session: Session }) {
   const [issued, setIssued] = useState('');
   const [busy, setBusy] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState({ received: 0, total: 0 });
+  const downloadDialog = useRef<HTMLDialogElement>(null);
+  const downloadController = useRef<AbortController | null>(null);
+  useEffect(() => {
+    if (downloading && !downloadDialog.current?.open) downloadDialog.current?.showModal();
+    if (!downloading && downloadDialog.current?.open) downloadDialog.current.close();
+  }, [downloading]);
+  useEffect(() => () => downloadController.current?.abort(), []);
+
   async function downloadConnector() {
+    if (downloadController.current) return;
+    const controller = new AbortController();
+    downloadController.current = controller;
+    setDownloadProgress({ received: 0, total: 0 });
     setDownloading(true);
-    setNotice('Downloading the Windows x64 installer…');
+    setNotice('');
     try {
-      const response = await fetch('/connector-download', { headers: { Authorization: 'Bearer ' + session.access_token } });
+      const response = await fetch('/connector-download', { headers: { Authorization: 'Bearer ' + session.access_token }, signal: controller.signal });
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.error ?? 'Connector download failed');
       }
       const name = response.headers.get('Content-Disposition')?.match(/filename="(TallyConnector-Setup-[\d.]+\.exe)"/u)?.[1];
-      if (!name) throw new Error('Connector download is unavailable');
-      const url = URL.createObjectURL(await response.blob());
+      if (!name || !response.body) throw new Error('Connector download is unavailable');
+      const size = Number(response.headers.get('X-Installer-Size'));
+      const total = Number.isSafeInteger(size) && size > 0 ? size : 0;
+      setDownloadProgress({ received: 0, total });
+      let received = 0;
+      let lastUpdate = 0;
+      const stream = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, output) {
+          received += chunk.byteLength;
+          if (received - lastUpdate >= 1024 * 1024 || received === total) {
+            lastUpdate = received;
+            setDownloadProgress({ received, total });
+          }
+          output.enqueue(chunk);
+        },
+      }));
+      const installer = await new Response(stream, { headers: { 'Content-Type': 'application/octet-stream' } }).blob();
+      if (controller.signal.aborted) return;
+      if (!installer.size || (total && installer.size !== total)) throw new Error('The installer download was incomplete. Please try again.');
+      const url = URL.createObjectURL(installer);
       const link = document.createElement('a');
       link.href = url;
       link.download = name;
@@ -209,9 +252,12 @@ function Dashboard({ session }: { session: Session }) {
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      setNotice('Installer downloaded. Open it to install Tally Connector.');
-    } catch (error) { setNotice(errorText(error)); }
-    finally { setDownloading(false); }
+      setNotice('Installer sent to your browser downloads. Open it to install Tally Connector.');
+    } catch (error) { setNotice(controller.signal.aborted ? 'Connector download cancelled.' : errorText(error)); }
+    finally {
+      downloadController.current = null;
+      setDownloading(false);
+    }
   }
   const [menu, setMenu] = useState(false);
   useEffect(() => {
@@ -284,12 +330,14 @@ function Dashboard({ session }: { session: Session }) {
   const searchMatch = (text: string) => text.toLowerCase().includes(search.trim().toLowerCase());
   const companyLabel = (id: string) => companies.data?.data.find((company) => company.id === id)?.name ?? id;
 
-  function navigate(next: Page) { setPage(next); setMenu(false); setNotice(''); setIssued(''); setSearch(''); setPreviewJob(undefined); setViewedWorkbook(undefined); }
+  function navigate(next: Page) {
+    setPage(next); setMenu(false); setNotice(''); setIssued(''); setSearch(''); setPreviewJob(undefined); setViewedWorkbook(undefined);
+    window.scrollTo(0, 0);
+  }
   const latestReceiptWorkbook = jobs.data?.data.find((job) => job.status === 'completed' && job.output_format === 'xlsx');
   function viewWorkbook(job: Job) {
     navigate('data');
     setViewedWorkbook(job);
-    window.scrollTo(0, 0);
   }
   async function run(action: () => Promise<void>) {
     setBusy(true); setNotice(''); setIssued('');
@@ -327,14 +375,35 @@ function Dashboard({ session }: { session: Session }) {
       </tr>)}</tbody></table></div> : <p>No matching exports.</p>}
   </Panel>;
   return <div className={`workspace ${menu ? 'menu-open' : ''}`}>
+    <dialog ref={downloadDialog} className="connector-download-dialog" aria-labelledby="connector-download-title"
+      onCancel={(event) => { event.preventDefault(); downloadController.current?.abort(); }}>
+      <div className="connector-download-icon"><ArrowDownToLine size={24} aria-hidden="true" /></div>
+      <h2 id="connector-download-title">Downloading Tally Connector</h2>
+      <p>{downloadProgress.total
+        ? `${(downloadProgress.received / 1048576).toFixed(1)} of ${(downloadProgress.total / 1048576).toFixed(1)} MB`
+        : downloadProgress.received ? `${(downloadProgress.received / 1048576).toFixed(1)} MB downloaded` : 'Preparing the Windows installer…'}</p>
+      <progress aria-label="Installer download progress" max={downloadProgress.total || 1}
+        value={downloadProgress.total ? Math.min(downloadProgress.received, downloadProgress.total) : undefined} />
+      <button type="button" className="secondary" onClick={() => downloadController.current?.abort()}>Cancel download</button>
+    </dialog>
     {menu && <button type="button" className="navigation-backdrop" aria-label="Close navigation" onClick={() => setMenu(false)} />}
-    <aside id="workspace-navigation"><div className="brand"><FileSpreadsheet size={20} /> Tally Workspace</div>
-      <nav aria-label="Workspace">{nav.filter((item) => item.id === 'admin' ? profile.data?.platform_admin : isOwner || !['devices','keys','team','schedules'].includes(item.id)).map(({ id, label, icon: Icon }) =>
-        <button key={id} className={id === page ? 'nav-active' : ''} aria-current={id === page ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={18} />{label}</button>)}</nav>
+    <aside id="workspace-navigation" className="workspace-sidebar">
+      <div className="sidebar-header"><div className="brand"><FileSpreadsheet size={20} /> Tally Workspace</div>
+        <button type="button" className="sidebar-close" aria-label="Close sidebar" onClick={() => setMenu(false)}><X size={19} /></button>
+      </div>
+      <nav aria-label="Workspace">{navigationGroups.map(({ label, pages }) => {
+        const items = nav.filter(({ id }) => pages.includes(id) &&
+          (id === 'admin' ? profile.data?.platform_admin : isOwner || !['devices', 'keys', 'team', 'schedules'].includes(id)));
+        return items.length > 0 && <div key={label} className="navigation-group">
+          <p className="navigation-label">{label}</p>
+          {items.map(({ id, label, icon: Icon }) => <button key={id} className={id === page ? 'nav-active' : ''}
+            aria-current={id === page ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={17} aria-hidden="true" />{label}</button>)}
+        </div>;
+      })}</nav>
       <div className="sidebar-bottom">{workspaceConnectorDownload ?
         <button disabled={downloading} onClick={() => void downloadConnector()}><ArrowDownToLine size={17} />{downloading ? 'Downloading…' : 'Download connector'}</button> :
         connectorUrl && <a href={connectorUrl}><ArrowDownToLine size={17} /> Download connector</a>}
-        <button onClick={() => { void auth?.signOut(); queryClient.clear(); }}>Sign out</button></div>
+        <button onClick={() => { void auth?.signOut(); queryClient.clear(); }}><LogOut size={17} aria-hidden="true" /> Sign out</button></div>
     </aside>
     <div className="body"><header className="topbar"><button className="icon-button menu-button" aria-label="Toggle sidebar" aria-expanded={menu}
       aria-controls="workspace-navigation" onClick={() => setMenu(!menu)}><Menu size={20} /></button>
@@ -373,7 +442,13 @@ function Dashboard({ session }: { session: Session }) {
         })}>Generate activation code</button>
         {devices.isLoading ? <p>Loading devices...</p> : devices.data?.data.length ? <ul className="records">
           {devices.data.data.filter((device) => searchMatch(device.name)).map((device) => <li key={device.id}>
-            <Monitor size={18} /><div><strong>{device.name}</strong><p>{device.last_seen_at ? formatDate(device.last_seen_at) : 'Awaiting first heartbeat'}</p></div>
+            <Monitor size={18} /><div><strong>{device.name}</strong>
+              <p>{device.last_seen_at ? 'Last cloud heartbeat ' + formatDate(device.last_seen_at) : 'Awaiting first heartbeat'}</p>
+              <p>{device.tally_status && device.tally_checked_at
+                ? tallySourceStatus[device.tally_status] + ' · ' + formatDate(device.tally_checked_at)
+                : 'No Tally source test reported'}</p>
+              {device.connector_version && <p>Connector {device.connector_version}</p>}
+            </div>
             {device.revoked_at ? <Status status="revoked" /> : <button className="secondary" disabled={busy} onClick={() => void run(async () => {
               await api(session, `/organisations/${orgId}/devices/${device.id}`, { method: 'DELETE' }); await devices.refetch();
             })}>Revoke</button>}</li>)}</ul> : <p>No devices paired.</p>}
@@ -389,6 +464,19 @@ function Dashboard({ session }: { session: Session }) {
           <p>Open a company in TallyPrime and authorise it in the paired connector.</p>}
       </Panel>}
       {selected && page === 'data' && <>
+        {isOwner && <Panel title="Cloud source snapshots"><Suspense fallback={<p role="status">Loading snapshots...</p>}>
+          <CloudSnapshots key={orgId} companies={companies.data?.data ?? []}
+            jobs={jobs.data?.data.filter((job) => job.dataset === 'source-snapshot') ?? []} busy={busy}
+            getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url}
+            submit={onSubmit(async (data) => {
+              await api(session, '/source-snapshots', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() },
+                body: JSON.stringify({ organisation_id: orgId, company_id: data.get('company'), collection: data.get('collection'),
+                  ...(data.get('collection') === 'vouchers' && { period: { from: data.get('from'), to: data.get('to') } }),
+                }),
+              });
+              await jobs.refetch();
+            })} />
+        </Suspense></Panel>}
         <Panel title="Customer ledgers">
           <CustomerLedgers key={orgId} companies={companies.data?.data ?? []} jobs={jobs.data?.data ?? []}
             getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url}

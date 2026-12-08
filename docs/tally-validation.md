@@ -1,5 +1,53 @@
 # Live TallyPrime validation
 
+## Local source archive
+
+In a connector build containing **Local source archive**, discover the open companies, select a company and collection, and save a SQLite file. For vouchers, enter the date range. To resume after interruption, select the same file, endpoint, company, collection and date range. The desktop and command line use the same archive format.
+
+```powershell
+npm.cmd run tally -- archive --company "Tally Practice" --collection ledgers --output tally-source.sqlite
+npm.cmd run tally -- archive --company "Tally Practice" --collection vouchers --from 2026-04-01 --to 2026-04-30 --output tally-source.sqlite --batch-days 7
+npm.cmd run tally -- archive-status --output tally-source.sqlite
+```
+
+Completed batches are reused by default. Select **Fetch again to capture changes** or pass `--refresh` to fetch fresh snapshots. For a complete resume, keep the batch size and date boundaries the same. The archive stores original decoded XML, a SHA-256 content hash, extraction time, mapping version and ordinal JSON records. The nested XML remains authoritative where JSON cannot represent source ordering or formatting. Identical snapshots in the same scope share storage and the current pointer can select an earlier identical revision. Date batches split after a source timeout or the 16 MiB response limit. A one-day or undated collection that exceeds the limit fails explicitly.
+
+The archive includes sensitive source data. Keep the database and any SQLite sidecar files in an access-controlled local folder. Counts refer to archived response records, can overlap if different date partitions were requested, and do not establish full company coverage or accounting reconciliation.
+
+Open **Browse a local archive** in the connector to search a saved snapshot and inspect its original nested record fields. The CLI can list snapshots, page through records and compare two snapshots from the same source scope.
+
+```powershell
+npm.cmd run tally -- archive-batches --output tally-source.sqlite --company "Tally Practice" --limit 20
+npm.cmd run tally -- archive-records --output tally-source.sqlite --snapshot 1 --limit 20 --search "Cash"
+npm.cmd run tally -- archive-compare --output tally-source.sqlite --before 1 --after 2
+```
+
+The paging commands return a `next` cursor for `--after`. A record search scans the selected snapshot's JSON text and returns only one page. Comparison pairs records by a nonempty source GUID and hashes the stored JSON; it reports duplicate GUIDs and records without a GUID separately. A record missing from the later snapshot needs independent verification before it can be treated as deleted. Snapshot comparison does not perform accounting reconciliation.
+
+## Voucher coverage in cloud snapshots
+
+Capture **Vouchers** for an authorised company and date range. Inspect the result to filter by the voucher types and status flags actually returned by Tally, including order, inventory, custom or payroll types when present. Inspect a voucher for the nested source lines that were captured, or export a selected line category as CSV. The export includes all matching vouchers in the snapshot, their source paths, the discovered field columns and the raw line data. Bank lines represent voucher allocations. Tax lines represent source values. Neither line export establishes bank reconciliation, statutory filing readiness or financial accuracy.
+
+### Bank statement review
+
+Open **Review a bank statement** from an inspected voucher snapshot. Select the captured bank ledger, then load a UTF-8 CSV headed `date,reference,amount` with ISO dates and signed deposits or withdrawals in the ledger currency. The browser reads the statement locally and compares references and exact decimal amounts. Circular reuse of a Tally allocation across multiple statement rows and multiple candidates are marked ambiguous. Explicitly optional and cancelled vouchers are excluded. Candidate matches require review of the displayed statement date and source voucher. The action does not post or change bank reconciliation in Tally.
+
+Select a candidate voucher to inspect its source record. **Download review CSV** exports every row matching the current status filter, including the candidate voucher and its source location.
+
+Approve a candidate's statement bank date only after reviewing the voucher. **Download approved bank dates** creates a handoff for TallyPrime's **Bank Reconciliation (Manual)** report. After saving the dates in TallyPrime, capture another voucher snapshot for the same company and period. Return to the original review, choose the newer snapshot, and select **Verify bank dates from Tally**. Verification requires an unambiguous allocation with the same source voucher GUID, ledger, reference, amount, and expected bank date. The review and approvals stay in the current browser session, and the export records the review time and observed result. The connector performs read-back only.
+
+### GST register review
+
+Capture and inspect a voucher snapshot. Under **Review GST register**, load an independently prepared UTF-8 register with the header `date,voucher_type,voucher_number,gstin,cgst,sgst,igst,cess`. Use the same company, GST registration and dates, preserve voucher number formatting, and use signed Tally posting amounts. Map captured ledger names to GST components before comparing. The register stays in the browser. Review duplicate or missing vouchers, unreadable amounts, GSTIN differences and vouchers with mapped postings omitted from the reference. Download the review CSV for evidence. Matching mapped postings does not validate return classification, taxable value, HSN, place of supply, amendments or filing completeness.
+
+Use [TallyPrime’s native GSTR-1 export](https://help.tallysolutions.com/tally-prime/gstr-1/india-gst-data-capturing-in-gstr-1-e-return-tally/) for filing. The review CSV is an internal comparison format.
+
+### Inventory and order review
+
+Capture and inspect a **Vouchers** snapshot for the full order period. Under **Review inventory and orders**, search stock lines and their batch locations, manufacture and expiry values, and source order references. Order trace groups explicit order references by purchase or sales direction, party and item. It flags multiple captured order vouchers as ambiguous and reports a missing originating order when appropriate. Unavailable or custom voucher type classifications stay in the movement view. Order trace is evidence of captured stages. It does not calculate order completion or authoritative pending quantities.
+
+In a **Stock items** snapshot, open **Compare stock quantities and values** and use an independent Stock Summary register prepared with `item,closing_quantity,closing_value`. The company, report date, currency, units and valuation settings must match. The review compares captured fields and distinguishes unavailable source values from differences. Use TallyPrime's native reports for authoritative stock valuation and pending orders.
+
 ## Cloud-hosted TallyPrime
 
 - **Windows cloud VM with installation access.** Install Tally Connector inside the remote Windows session. In TallyPrime, enable its HTTP server and open the company. In the connector, use Tally host `127.0.0.1` and the configured Tally HTTP port (usually `9000`).

@@ -4,7 +4,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
-import { datasets } from '../../../packages/types/src/index.ts';
+import { datasets, sourceCollections, type SourceCollection } from '../../../packages/types/src/index.ts';
 import { openapi } from './openapi.ts';
 import { companyName, periodSchema, reportSchema } from '../../../packages/validation/src/index.ts';
 
@@ -23,6 +23,9 @@ const label = z.string().trim().min(1).max(120);
 const scopes = z.array(z.enum(['companies:read', 'exports:write', 'exports:read'])).min(1).max(3);
 const formats = { xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', csv: 'text/csv', json: 'application/json' } as const;
 const formatSchema = z.enum(['xlsx','csv','json']);
+const sourceCollection = z.custom<SourceCollection>((value) => typeof value === 'string' && Object.hasOwn(sourceCollections, value));
+const sourceSnapshotInput = z.object({ collection: sourceCollection, period: periodSchema.optional() }).refine(
+  ({ collection, period }) => (collection === 'vouchers') === Boolean(period), 'Voucher snapshots require a date range');
 const pagination = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(100),
   offset: z.coerce.number().int().min(0).max(100_000).default(0),
@@ -120,7 +123,7 @@ app.get('/pricing', publicCors, async (c) => {
 
 api.use('*', cors({
   origin: (origin, c) => origin === c.env.WEB_ORIGIN ? origin : null,
-  allowHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Lease-Id'],
+  allowHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Lease-Id', 'X-Tally-Source-Snapshots'],
   allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
 }));
 api.use('*', bodyLimit({ maxSize: 8388608, onError: (c) => c.json({ success: false, error: 'Request exceeds 8 MiB' }, 413) }));
@@ -195,7 +198,8 @@ api.get('/organisations/:org/devices', async (c) => {
   const { db, actor } = c.var;
   const org = identifier.parse(c.req.param('org'));
   await membership(db, actor, org, undefined, true);
-  return c.json({ data: checked(await db.from('devices').select('id,name,last_seen_at,revoked_at').eq('organisation_id', org).limit(100)) });
+  return c.json({ data: checked(await db.from('devices')
+    .select('id,name,last_seen_at,revoked_at,tally_status,tally_checked_at,connector_version').eq('organisation_id', org).limit(100)) });
 });
 api.delete('/organisations/:org/devices/:id', async (c) => {
   const { db, actor } = c.var;
@@ -225,10 +229,22 @@ api.post('/connector/logout', async (c) => {
   checked(await c.var.db.from('devices').update({ revoked_at: new Date().toISOString() }).eq('id', c.var.actor.id));
   return c.body(null, 204);
 });
+api.post('/connector/source-health', async (c) => {
+  const { db, actor } = c.var;
+  const { tally_status, connector_version } = z.object({
+    tally_status: z.enum(['reachable', 'no-company', 'unreachable', 'invalid-response']),
+    connector_version: z.string().min(1).max(40).regex(/^[0-9A-Za-z.+-]+$/u),
+  }).strict().parse(await c.req.json());
+  checked(await db.from('devices').update({ tally_status, connector_version, tally_checked_at: new Date().toISOString() })
+    .eq('id', actor.id).eq('organisation_id', actor.organisation).is('revoked_at', null));
+  return c.body(null, 204);
+});
 api.post('/connector/poll', async (c) => {
   const { db, actor } = c.var;
-  checked(await db.from('devices').update({ last_seen_at: new Date().toISOString() }).eq('id', actor.id).is('revoked_at', null));
-  const [job] = checked(await db.rpc('claim_tally_job', { p_device: actor.id, p_job: null })) as unknown[];
+  const capable = c.req.header('X-Tally-Source-Snapshots') === '1';
+  checked(await db.from('devices').update({ last_seen_at: new Date().toISOString(), source_snapshots: capable }).eq('id', actor.id).is('revoked_at', null));
+  const [job] = checked(await db.rpc('claim_tally_job', { p_device: actor.id, p_job: null,
+    ...(capable && { p_source_snapshots: true }) })) as unknown[];
   return c.json({ job: job ?? null, poll_after_seconds: 60 });
 });
 api.post('/connector/heartbeat', async (c) => {
@@ -274,6 +290,20 @@ api.post('/connector/jobs/:id/result', async (c) => {
   const data = await c.req.arrayBuffer();
   if (!data.byteLength || (format === 'xlsx' && (data.byteLength < 4 || new DataView(data).getUint32(0) !== 0x504b0304))) {
     fail(400, 'Invalid export file');
+  }
+  if (job.parameters.dataset === 'source-snapshot') {
+    const params = sourceSnapshotInput.parse({ collection: job.parameters.collection, period: job.parameters.period });
+    const source = z.object({ collection: sourceCollection, period: periodSchema.optional(), company: companyName,
+      sourceType: z.string(), xml: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+      extractedAt: z.iso.datetime(), mappingVersion: z.literal(1), accountingStatus: z.literal('unreconciled'),
+      records: z.array(z.unknown()).refine((rows) => rows.every((row) => row !== null && typeof row === 'object' && !Array.isArray(row))),
+    }).strict().parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)));
+    const assignment = checked(await db.from('extraction_jobs').select('tally_companies!inner(name)')
+      .eq('id', id).eq('device_id', actor.id).returns<{ tally_companies: { name: string } }[]>().maybeSingle());
+    if (!assignment || source.company !== assignment.tally_companies.name ||
+        source.collection !== params.collection || source.sourceType !== sourceCollections[params.collection] ||
+        source.period?.from !== params.period?.from || source.period?.to !== params.period?.to ||
+        await digest(source.xml) !== source.sha256) fail(400, 'Source snapshot does not match the job');
   }
   const upload = await bucket.upload(path, data, { contentType, upsert: false });
   if (upload.error && (upload.error as { statusCode?: string }).statusCode !== '409') fail(500, 'Upload failed');
@@ -350,15 +380,36 @@ async function queueDataset(c: Context<{ Bindings: Env; Variables: Variables }>,
 }
 
 for (const dataset of datasets) api.get('/' + dataset, (c) => queueDataset(c, dataset));
+api.post('/source-snapshots', async (c) => {
+  const { actor, db } = c.var;
+  const { organisation_id, company_id, collection, period } = z.object({
+    organisation_id: identifier, company_id: identifier, collection: sourceCollection, period: periodSchema.optional(),
+  }).strict().parse(await c.req.json());
+  await membership(db, actor, organisation_id, undefined, true);
+  sourceSnapshotInput.parse({ collection, period });
+  const key = z.string().min(8).max(128).parse(c.req.header('Idempotency-Key'));
+  const company = checked(await db.from('tally_companies').select('devices!inner(source_snapshots,revoked_at)')
+    .eq('id', company_id).eq('organisation_id', organisation_id).eq('enabled', true)
+    .returns<{ devices: { source_snapshots: boolean; revoked_at: string | null } }[]>().maybeSingle());
+  if (!company || company.devices.revoked_at) fail(409, 'Company unavailable');
+  if (!company.devices.source_snapshots) fail(409, 'Update the assigned connector and synchronise it before capturing source snapshots');
+  const id = checked(await db.rpc('queue_tally_export', {
+    p_org: organisation_id, p_company: company_id, p_actor: actor.id, p_key: key,
+    p_params: { dataset: 'source-snapshot', collection, ...(period && { period }) },
+  }));
+  return c.json({ job_id: id }, 202);
+});
 api.get('/outstanding', (c) => queueDataset(c, z.enum(['receivables','payables']).default('receivables').parse(c.req.query('kind'))));
 
 async function getJob(db: Db, actor: Actor, org: string, id: string) {
   await membership(db, actor, org, 'exports:read');
-  const job = checked(await db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts')
+  const job = checked(await db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts,parameters')
     .eq('id', id).eq('organisation_id', org).maybeSingle());
   if (!job) fail(404, 'Job unavailable');
+  const { parameters, ...summary } = job;
+  if (parameters?.dataset === 'source-snapshot') await membership(db, actor, org, undefined, true);
   await canAccessCompany(db, actor, org, job.company_id, 'exports:read');
-  return job;
+  return summary;
 }
 api.get('/jobs/:id', async (c) => {
   const { db, actor } = c.var;
@@ -376,11 +427,13 @@ api.get('/jobs', async (c) => {
     if (!grants?.length) return c.json({ data: [], pagination: page });
     query = query.in('company_id', grants.map((row) => row.company_id));
   }
+  if (role !== 'owner') query = query.or('parameters->>dataset.is.null,parameters->>dataset.neq.source-snapshot');
   const rows = checked(await query.order('created_at', { ascending: false }).order('id')
     .range(page.offset, page.offset + page.limit - 1));
   return c.json({ data: rows?.map(({ parameters, ...job }) => ({
     ...job,
     dataset: parameters?.dataset ?? null,
+    ...(parameters?.dataset === 'source-snapshot' && { collection: parameters.collection, period: parameters.period ?? null }),
     output_format: parameters?.dataset ? 'json' : parameters?.format ?? 'xlsx',
   })) ?? [], pagination: page });
 });

@@ -42,6 +42,9 @@ next-env.d.ts
 
 /dist/
 *.xlsx
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 
 **/.dev.vars
 !/apps/web/.env.example

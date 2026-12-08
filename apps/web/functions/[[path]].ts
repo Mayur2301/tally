@@ -69,6 +69,7 @@ async function downloadInstaller({ request, env }: Context, url: URL) {
   return new Response(stream, { headers: {
     'Content-Type': 'application/octet-stream',
     'Content-Disposition': 'attachment; filename="' + manifest.name + '"',
+    'X-Installer-Size': String(manifest.parts.reduce((total, size) => total + size, 0)),
     'Cache-Control': 'private, no-store',
     'X-Content-Type-Options': 'nosniff',
   } });

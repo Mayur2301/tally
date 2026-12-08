@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { TallyClient } from '../../../packages/tally-engine/src/index.ts';
 import { writeWorkbook } from '../../../packages/report-engine/src/index.ts';
+import { sourceCollections, type SourceCollection } from '../../../packages/types/src/index.ts';
 
 async function main() {
   const { positionals, values } = parseArgs({
@@ -15,6 +16,14 @@ async function main() {
       output: { type: 'string' },
       'receipt-type': { type: 'string', default: 'Receipt' },
       'native-totals': { type: 'string' },
+      collection: { type: 'string' },
+      'batch-days': { type: 'string', default: '31' },
+      snapshot: { type: 'string' },
+      before: { type: 'string' },
+      after: { type: 'string', default: '0' },
+      limit: { type: 'string', default: '50' },
+      search: { type: 'string' },
+      refresh: { type: 'boolean' },
       help: { type: 'boolean' },
     },
   });
@@ -23,12 +32,51 @@ async function main() {
   if (values.help) {
     console.log('companies [--host HOST] [--port PORT]\n' +
       'export --company NAME --from YYYY-MM-DD --to YYYY-MM-DD --output FILE.xlsx ' +
-      '[--receipt-type NAME] [--native-totals FILE.json] [--host HOST] [--port PORT]');
+      '[--receipt-type NAME] [--native-totals FILE.json] [--host HOST] [--port PORT]\n' +
+      'archive --company NAME --collection COLLECTION --output FILE.sqlite [--from DATE --to DATE] [--batch-days N] [--refresh]\n' +
+      'archive-status --output FILE.sqlite\n' +
+      'archive-batches --output FILE.sqlite [--company NAME] [--collection COLLECTION] [--after ID] [--limit N]\n' +
+      'archive-records --output FILE.sqlite --snapshot ID [--after ORDINAL] [--limit N] [--search TEXT]\n' +
+      'archive-compare --output FILE.sqlite --before SNAPSHOT_ID --after SNAPSHOT_ID\n' +
+      'Collections: ' + Object.keys(sourceCollections).join(', '));
+    return;
+  }
+  if (positionals.length === 1 && values.output?.toLowerCase().endsWith('.sqlite') &&
+      (command === 'archive-batches' || command === 'archive-records' || command === 'archive-compare')) {
+    const { archiveBatches, archiveRecords, compareArchiveBatches } = await import('../../../packages/tally-engine/src/archive-reader.ts');
+    const after = Number(values.after);
+    const limit = Number(values.limit);
+    const result = command === 'archive-batches'
+      ? archiveBatches(values.output, { after, limit, company: values.company, collection: values.collection })
+      : command === 'archive-records'
+        ? archiveRecords(values.output, Number(values.snapshot), { after, limit, search: values.search })
+        : compareArchiveBatches(values.output, Number(values.before), after);
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
   const tally = new TallyClient(values.host, Number(values.port));
   if (positionals.length === 1 && command === 'companies') {
     console.log(JSON.stringify(await tally.companies(), null, 2));
+    return;
+  }
+  if (positionals.length === 1 && command === 'archive-status' && values.output?.toLowerCase().endsWith('.sqlite')) {
+    const { archiveStatus } = await import('../../../packages/tally-engine/src/archive.ts');
+    console.log(JSON.stringify({ collections: archiveStatus(values.output), accountingStatus: 'unreconciled' }, null, 2));
+    return;
+  }
+  if (positionals.length === 1 && command === 'archive') {
+    if (!values.company || !values.collection || !Object.hasOwn(sourceCollections, values.collection) ||
+      !values.output?.toLowerCase().endsWith('.sqlite') || Boolean(values.from) !== Boolean(values.to)) {
+      throw new Error('Run npm run tally -- --help for archive usage');
+    }
+    const { archiveSource } = await import('../../../packages/tally-engine/src/archive.ts');
+    const totals = await archiveSource({
+      client: tally, file: values.output, connection: `${values.host}:${values.port}`, company: values.company,
+      collection: values.collection as SourceCollection,
+      dates: values.from && values.to ? { from: values.from, to: values.to } : undefined,
+      batchDays: Number(values['batch-days']), refresh: values.refresh ?? false,
+    });
+    console.log(JSON.stringify({ ...totals, accountingStatus: 'unreconciled' }));
     return;
   }
   if (positionals.length !== 1 || command !== 'export' || !values.company ||
