@@ -10,7 +10,7 @@ function csvCell(value: string) {
   return '"' + (formula ? "'" + value : value).replaceAll('"', '""') + '"';
 }
 
-export async function customerLedgerExport(format: CustomerExportFormat, columns: string[], rows: string[][]) {
+export async function customerLedgerExport(format: CustomerExportFormat, columns: string[], rows: string[][], worksheetName = 'Customer ledgers') {
   switch (format) {
     case 'XML': {
       const records = rows.map((row) => '  <Ledger>' + columns.map((column, index) =>
@@ -29,7 +29,7 @@ export async function customerLedgerExport(format: CustomerExportFormat, columns
     case 'Excel': {
       const { default: ExcelJS } = await import('exceljs');
       const workbook = new ExcelJS.Workbook();
-      const sheet = workbook.addWorksheet('Customer ledgers', { views: [{ state: 'frozen', xSplit: 2, ySplit: 1 }] });
+      const sheet = workbook.addWorksheet(worksheetName, { views: [{ state: 'frozen', xSplit: Math.min(2, columns.length - 1), ySplit: 1 }] });
       sheet.addRow(columns).font = { bold: true };
       sheet.addRows(rows);
       sheet.columns.forEach((column, index) => { column.width = index < 2 ? 28 : 20; });

@@ -29,4 +29,18 @@ test('connector installer parts are private and a member gets one complete insta
   assert.equal(response.headers.get('X-Installer-Size'), '5');
   assert.equal(response.headers.get('Content-Disposition'), 'attachment; filename="TallyConnector-Setup-1.0.0.exe"');
   assert.equal(await response.text(), 'abcde');
+  const post = (origin: string, token: string) => {
+    const body = new URLSearchParams({ access_token: token }).toString();
+    return onRequest({
+      request: new Request(root + '/connector-download', { method: 'POST', body, headers: {
+        Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': String(body.length),
+      } }),
+      env: { ASSETS: assets, TALLY_API: api },
+    });
+  };
+  assert.equal((await post('https://other.example', 'member')).status, 403);
+  assert.equal((await post(root, 'outsider')).status, 403);
+  const native = await post(root, 'member');
+  assert.match(native.headers.get('Content-Disposition') ?? '', /^attachment;/u);
+  assert.equal(await native.text(), 'abcde');
 });

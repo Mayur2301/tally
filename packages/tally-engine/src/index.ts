@@ -2,7 +2,9 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import type { Company, CompanyExtract, Dataset, DateRange, Ledger, Posting, Receipt } from '../../types/src/index.ts';
 import { companyName, decimalText, periodSchema } from '../../validation/src/index.ts';
 import { createHash } from 'node:crypto';
-import { sourceCollections, type SourceCollection } from '../../types/src/index.ts';
+import { additionalNativeReports, sourceCollections, type SourceCollection, type voucherDetailReports } from '../../types/src/index.ts';
+import { transactionLines, voucherSummary, type TransactionSection } from './inspection.ts';
+import { inventoryEvidence, orderVoucherTypes } from './inventory-review.ts';
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -23,6 +25,28 @@ const collections = {
   CostCentre: ['Name', 'Parent'],
   Ledger: ['Name', 'Parent', 'OpeningBalance', 'ClosingBalance'],
 } as const;
+
+// TDL's top-level wildcard does not request methods inside voucher subcollections.
+const voucherSnapshotFetch = [
+  '*',
+  'AllLedgerEntries.*',
+  'AllLedgerEntries.BillAllocations.*',
+  'AllLedgerEntries.BankAllocations.*',
+  'GSTDetails.*',
+  'GSTDetails.RateDetails.*',
+  'AllLedgerEntries.CategoryAllocations.*',
+  'AllLedgerEntries.CategoryAllocations.CostCentreAllocations.*',
+  ...['AllInventoryEntries', 'InventoryEntriesIn', 'InventoryEntriesOut', 'AllLedgerEntries.InventoryAllocations'].flatMap((entry) => [
+    `${entry}.*`, `${entry}.BatchAllocations.*`, `${entry}.OrderAllocations.*`,
+    `${entry}.BatchAllocations.OrderAllocations.*`,
+    `${entry}.GSTDetails.*`, `${entry}.GSTDetails.RateDetails.*`,
+    `${entry}.AccountingAllocations.*`, `${entry}.AccountingAllocations.BillAllocations.*`,
+  ]),
+  'CategoryEntry.*',
+  'CategoryEntry.EmployeeEntries.*',
+  'CategoryEntry.EmployeeEntries.PayHeadAllocations.*',
+  'AttendanceEntries.*',
+].join(', ');
 
 function envelope(type: 'Data' | 'Collection', id: string, variables: string, tdl = '') {
   return '<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST>' +
@@ -172,9 +196,15 @@ const collectionForDataset = {
 } as const;
 
 const nativeReportForDataset = {
+  ...additionalNativeReports,
   'trial-balance': 'Trial Balance', 'profit-loss': 'Profit and Loss',
   'balance-sheet': 'Balance Sheet', receivables: 'Bills Receivable', payables: 'Bills Payable',
 } as const;
+const voucherDetailSections = {
+  'bank-allocation-report': 'Bank allocations',
+  'voucher-tax-detail': 'Tax details',
+  'payroll-attendance-detail': 'Payroll and attendance',
+} satisfies Record<Exclude<keyof typeof voucherDetailReports, 'stock-movement-detail'>, TransactionSection>;
 
 const voucherTypeForDataset = {
   sales: 'Sales', purchases: 'Purchase', receipts: 'Receipt', payments: 'Payment', contra: 'Contra',
@@ -273,11 +303,14 @@ export class TallyClient {
     const selection = await this.companySelection(company);
     const id = 'Tally Workspace Source';
     const voucherFilter = '<FILTER>WorkspaceVoucherPeriod</FILTER>';
-    const formula = '<SYSTEM TYPE="Formulae" NAME="WorkspaceVoucherPeriod">$Date &gt;= ##SVFromDate AND $Date &lt;= ##SVToDate</SYSTEM>';
+    const dateKey = '($$YearOfDate:$Date * 10000 + $$MonthOfDate:$Date * 100 + $$DayOfDate:$Date)';
+    const fromKey = period?.from.replaceAll('-', '');
+    const toKey = period?.to.replaceAll('-', '');
+    const formula = `<SYSTEM TYPE="Formulae" NAME="WorkspaceVoucherPeriod">${dateKey} &gt;= ${fromKey} AND ${dateKey} &lt;= ${toKey}</SYSTEM>`;
     const companyFilter = '<FILTER>WorkspaceSourceCompany</FILTER>';
     const companyFormula = '<SYSTEM TYPE="Formulae" NAME="WorkspaceSourceCompany">$Name = ##SVCurrentCompany</SYSTEM>';
     const tdl = '<TDL><TDLMESSAGE>' +
-      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>*</FETCH>${period ? voucherFilter : collection === 'company' ? companyFilter : ''}</COLLECTION>` +
+      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>${collection === 'vouchers' ? voucherSnapshotFetch : '*'}</FETCH>${period ? voucherFilter : collection === 'company' ? companyFilter : ''}</COLLECTION>` +
       (period ? formula : collection === 'company' ? companyFormula : '') + '</TDLMESSAGE></TDL>';
     const xml = await this.send(envelope('Collection', id, selection + (period ? dateVariables(period) : ''), tdl));
     const { body, status } = decodeResponse(xml);
@@ -328,14 +361,51 @@ export class TallyClient {
       return { company: name, dataset, data, accounting_status: 'unreconciled' };
     }
     const period = periodSchema.parse(dates);
+    if (dataset === 'stock-movement-detail') {
+      const { records } = await this.sourceSnapshot(name, 'vouchers', period);
+      const evidence = inventoryEvidence(records);
+      const data = evidence.movements.map(({ ordinal, voucher, ...line }) => ({
+        date: voucher.date, voucherType: voucher.type, voucherNumber: voucher.number, party: voucher.party,
+        cancelled: voucher.cancelled, optional: voucher.optional, guid: value(records[ordinal]?.GUID), ...line,
+      }));
+      return { company: name, dataset, period, data, layout: 'stock-movements', accounting_status: 'unreconciled' };
+    }
+    if (Object.hasOwn(voucherDetailSections, dataset)) {
+      const { records } = await this.sourceSnapshot(name, 'vouchers', period);
+      const section = voucherDetailSections[dataset as keyof typeof voucherDetailSections];
+      const data = records.flatMap((record) =>
+        (transactionLines(record).get(section) ?? []).map((line) => ({
+          ...voucherSummary(record), guid: value(record.GUID), ledger: line.ledger,
+          sourcePath: line.path, fields: line.record,
+        })));
+      return { company: name, dataset, period, data, layout: 'voucher-detail', accounting_status: 'unreconciled' };
+    }
     const variables = selection + dateVariables(period);
     if (Object.hasOwn(nativeReportForDataset, dataset)) {
       const report = nativeReportForDataset[dataset as keyof typeof nativeReportForDataset];
       const xml = await this.send(envelope('Data', report, variables));
-      const { envelope: source, body } = decodeResponse(xml);
-      if (Object.keys(object(body?.DATA) ?? source).filter((key) => !['HEADER','BODY'].includes(key)).length === 0) {
-        throw new Error('Tally returned an empty or unsupported native report');
+      const emptyEnvelope = /^\s*<ENVELOPE>\s*<\/ENVELOPE>\s*$/iu.test(xml);
+      if (emptyEnvelope && dataset === 'stock-summary') {
+        const id = 'Tally Workspace Closing Stock';
+        const data = responseRecords(await this.send(envelope('Collection', id, variables, '<TDL><TDLMESSAGE>' +
+          `<COLLECTION NAME="${id}"><TYPE>StockItem</TYPE>` +
+          '<FETCH>Name,Parent,BaseUnits,OpeningBalance,OpeningValue,ClosingBalance,ClosingValue,ClosingRate,GUID</FETCH>' +
+          '</COLLECTION></TDLMESSAGE></TDL>')), 'STOCKITEM');
+        return { company: name, dataset, period, data, layout: 'stock-item-balances', accounting_status: 'unreconciled' };
       }
+      if (emptyEnvelope && (dataset === 'sales-orders-report' || dataset === 'purchase-orders-report')) {
+        const kind = dataset === 'sales-orders-report' ? 'Sales Order' : 'Purchase Order';
+        const source = await this.sourceSnapshot(name, 'vouchers', period);
+        const { records: types } = await this.sourceSnapshot(name, 'voucher-types');
+        const supported = orderVoucherTypes(kind, types);
+        const data = source.records.filter((row) => supported.has(voucherSummary(row).type.toLowerCase()));
+        return { company: name, dataset, period, data, layout: 'order-vouchers', accounting_status: 'unreconciled' };
+      }
+      const hasRows = !emptyEnvelope && (() => {
+        const { envelope: source, body } = decodeResponse(xml);
+        return Object.keys(object(body?.DATA) ?? source).some((key) => !['HEADER','BODY','#text'].includes(key) && !key.startsWith('@_'));
+      })();
+      if (!hasRows) return { company: name, dataset, period, data: [], layout: 'native-report-empty', accounting_status: 'unreconciled' };
       const data: unknown = reportParser.parse(xml);
       return { company: name, dataset, period, data, layout: 'native-xml-tree', accounting_status: 'unreconciled' };
     }

@@ -18,6 +18,25 @@ const orderTypes = {
   'debit note': ['Purchase', 'Return'],
 } as const;
 
+export function orderVoucherTypes(kind: string, records: Record<string, unknown>[]) {
+  const included = new Set([kind.toLowerCase()]);
+  const children = new Map<string, string[]>();
+  for (const row of records) {
+    const name = read(row, 'NAME', '@_NAME').toLowerCase();
+    const parent = read(row, 'PARENT').toLowerCase();
+    if (name && parent && name !== parent) children.set(parent, [...(children.get(parent) ?? []), name]);
+  }
+  const queue = [...included];
+  for (const parent of queue) {
+    for (const name of children.get(parent) ?? []) {
+      if (included.has(name)) continue;
+      included.add(name);
+      queue.push(name);
+    }
+  }
+  return included;
+}
+
 function attachChildren(parents: TransactionLine[], children: TransactionLine[]) {
   const grouped = new Map<string, TransactionLine[]>();
   const parentPaths = new Set(parents.map(({ path }) => path));
@@ -50,8 +69,12 @@ export function inventoryEvidence(records: unknown[]) {
         billed: read(line.record, 'BILLEDQTY'), tracking: reference(read(line.record, 'TRACKINGNUMBER')),
       }));
       const orderRefs = [...new Set([record, ...((locations.get(path) ?? []).map((line) => line.record)),
-        ...((orders.get(path) ?? []).map((line) => line.record)), ...(classification?.[1] === 'Order' ? [header] : [])]
+        ...((orders.get(path) ?? []).map((line) => line.record))]
         .map((row) => reference(read(row, 'ORDERNO', 'ORDERNUMBER'))).filter(Boolean))];
+      if (!orderRefs.length && classification?.[1] === 'Order') {
+        const origin = reference(read(header, 'ORDERNO', 'ORDERNUMBER', 'BASICORDERREF', 'BASICBUYERORDERNO') || voucher.number);
+        if (origin) orderRefs.push(origin);
+      }
       return {
         ordinal, path, item: read(record, 'STOCKITEMNAME'), actual: read(record, 'ACTUALQTY'), billed: read(record, 'BILLEDQTY'),
         amount: read(record, 'AMOUNT'), rate: read(record, 'RATE'), voucher, batches, orderRefs,

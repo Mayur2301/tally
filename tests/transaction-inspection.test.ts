@@ -1,6 +1,23 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { transactionLines, voucherSummary } from '../packages/tally-engine/src/inspection.ts';
+import { populatedSourceFields, transactionLines, voucherSummary } from '../packages/tally-engine/src/inspection.ts';
+
+test('source field display omits blank branches and preserves populated values', () => {
+  const fields = populatedSourceFields({
+    BLANK: '  \n ',
+    NESTED: { NONE: null, '@_TYPE': 'String', '#text': ' ' },
+    EMPTY_LIST: [],
+    ZERO: 0,
+    BOOLEAN: false,
+    FLAG: 'No',
+    'NAMES.LIST': ['', { NAME: { '#text': ' Attendance ', '@_TYPE': 'String' } }],
+  });
+  assert.deepEqual(fields.map(({ name, text }) => [name, text]), [
+    ['ZERO', '0'], ['BOOLEAN', 'false'], ['FLAG', 'No'], ['NAMES.LIST', ''],
+  ]);
+  assert.equal(fields[3]?.children[0]?.name, 'Entry 2');
+  assert.equal(fields[3]?.children[0]?.children[0]?.text, 'Attendance');
+});
 
 test('voucher inspection preserves each supported nested allocation in its source path', () => {
   const payment = {

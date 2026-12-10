@@ -26,6 +26,16 @@ The paging commands return a `next` cursor for `--after`. A record search scans 
 
 ## Voucher coverage in cloud snapshots
 
+### Tally reports
+
+With Connector 1.0.6, choose a company, report and period under **Tally reports**. After the request completes, open **View report** for a paginated table and CSV or Excel export. **Download JSON** retains the connector's source tree for native reports. The tabular exports preserve text values and do not reconcile totals.
+
+In Connector 1.0.7, **Stock & orders** groups the stock and order reports. If Tally returns an empty native Stock Summary, the connector requests stock item quantities, values, and rates for the selected period. Use **Compare stock quantities and values** to compare the returned closing values with a native Stock Summary CSV. An empty Sales Orders or Purchase Orders response falls back to matching order vouchers, including custom types derived from the relevant standard type. **Stock movements** returns one row per captured stock line with its source path, quantity, and batch allocations. Use TallyPrime's native order report to confirm outstanding quantities.
+
+Bank allocation detail, voucher tax detail, and payroll and attendance detail project nested fields from voucher snapshots. Check the source path and voucher identity before relying on values. Bank reconciliation statements, statutory GST returns, and customer-specific native TDL reports require separate validation and integration.
+
+Use Connector v1.0.4 or later and capture **Vouchers** to request nested posting, bank, bill and inventory fields explicitly. Older snapshots preserve their original capture. Re-capture the voucher date range to populate their nested entries in the whiteboard.
+
 Capture **Vouchers** for an authorised company and date range. Inspect the result to filter by the voucher types and status flags actually returned by Tally, including order, inventory, custom or payroll types when present. Inspect a voucher for the nested source lines that were captured, or export a selected line category as CSV. The export includes all matching vouchers in the snapshot, their source paths, the discovered field columns and the raw line data. Bank lines represent voucher allocations. Tax lines represent source values. Neither line export establishes bank reconciliation, statutory filing readiness or financial accuracy.
 
 ### Bank statement review

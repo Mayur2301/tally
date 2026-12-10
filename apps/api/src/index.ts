@@ -4,7 +4,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
-import { datasets, sourceCollections, type SourceCollection } from '../../../packages/types/src/index.ts';
+import { additionalNativeReports, datasets, sourceCollections, voucherDetailReports, type SourceCollection } from '../../../packages/types/src/index.ts';
 import { openapi } from './openapi.ts';
 import { companyName, periodSchema, reportSchema } from '../../../packages/validation/src/index.ts';
 
@@ -242,7 +242,10 @@ api.post('/connector/source-health', async (c) => {
 api.post('/connector/poll', async (c) => {
   const { db, actor } = c.var;
   const capable = c.req.header('X-Tally-Source-Snapshots') === '1';
-  checked(await db.from('devices').update({ last_seen_at: new Date().toISOString(), source_snapshots: capable }).eq('id', actor.id).is('revoked_at', null));
+  const version = c.req.header('X-Tally-Connector-Version');
+  checked(await db.from('devices').update({ last_seen_at: new Date().toISOString(), source_snapshots: capable,
+    ...(version && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/u.test(version) ? { connector_version: version } : {}),
+  }).eq('id', actor.id).is('revoked_at', null));
   const [job] = checked(await db.rpc('claim_tally_job', { p_device: actor.id, p_job: null,
     ...(capable && { p_source_snapshots: true }) })) as unknown[];
   return c.json({ job: job ?? null, poll_after_seconds: 60 });
@@ -371,6 +374,19 @@ async function queueDataset(c: Context<{ Bindings: Env; Variables: Variables }>,
   const type = companyName.optional().parse(c.req.query('voucher_type'));
   const ledger = dataset === 'bank-transactions' || dataset === 'gst-transactions' ? companyName.parse(c.req.query('ledger')) : undefined;
   await canAccessCompany(db, actor, organisation, company, 'exports:write');
+  const detailReport = Object.hasOwn(voucherDetailReports, dataset);
+  if (detailReport || Object.hasOwn(additionalNativeReports, dataset)) {
+    const assigned = checked(await db.from('tally_companies').select('devices!inner(connector_version,revoked_at)')
+      .eq('id', company).eq('organisation_id', organisation).eq('enabled', true)
+      .returns<{ devices: { connector_version: string | null; revoked_at: string | null } }[]>().maybeSingle());
+    if (!assigned || assigned.devices.revoked_at) fail(409, 'Company unavailable');
+    const version = /^(\d{1,5})\.(\d{1,5})\.(\d{1,5})$/u.exec(assigned.devices.connector_version ?? '');
+    const minimumPatch = dataset === 'stock-movement-detail' ? 7 : detailReport ? 6 : 5;
+    if (!version || Number(version[1]) < 1 ||
+        (Number(version[1]) === 1 && Number(version[2]) === 0 && Number(version[3]) < minimumPatch)) {
+      fail(409, `Install Connector 1.0.${minimumPatch} or newer and synchronise it before fetching this report`);
+    }
+  }
   const id = checked(await db.rpc('queue_tally_export', {
     p_org: organisation, p_company: company, p_actor: actor.id, p_key: key,
     p_params: { dataset, ...(period ? { period } : {}), ...(type ? { voucher_type: type } : {}), ...(ledger ? { ledger } : {}) },

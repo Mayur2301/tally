@@ -6,6 +6,19 @@ export function sourceText(value: unknown): string {
   return '';
 }
 
+export type PopulatedSourceField = { name: string; text: string; children: PopulatedSourceField[]; isList: boolean };
+
+export function populatedSourceFields(value: unknown): PopulatedSourceField[] {
+  const entries = Array.isArray(value) ? value.map((child: unknown, index) => [`Entry ${index + 1}`, child] as const)
+    : isRecord(value) ? Object.entries(value) : [];
+  return entries.flatMap(([name, child]) => {
+    if (name === '#text' || name.startsWith('@_')) return [];
+    const text = sourceText(child);
+    const children = populatedSourceFields(child);
+    return text || children.length ? [{ name, text, children, isList: Array.isArray(child) }] : [];
+  });
+}
+
 function isRecord(value: unknown): value is SourceRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -23,7 +36,7 @@ const transactionCollections = {
 
 export type TransactionSection = keyof typeof transactionCollections;
 export const transactionSections = Object.keys(transactionCollections) as TransactionSection[];
-export type TransactionLine = { path: string; record: SourceRecord };
+export type TransactionLine = { path: string; record: SourceRecord; ledger?: string };
 const sectionByTag = new Map<string, TransactionSection>();
 for (const section of transactionSections) {
   for (const tag of transactionCollections[section]) sectionByTag.set(tag, section);
@@ -31,8 +44,9 @@ for (const section of transactionSections) {
 
 export function transactionLines(source: unknown) {
   const sections = new Map<TransactionSection, TransactionLine[]>();
-  function walk(record: unknown, path: string) {
+  function walk(record: unknown, path: string, parentLedger?: string) {
     if (!isRecord(record)) return;
+    const ledger = sourceText(record.LEDGERNAME) || parentLedger;
     for (const [tag, value] of Object.entries(record)) {
       if (tag.startsWith('@_')) continue;
       const section = sectionByTag.get(tag.toUpperCase().replace(/\.LIST$/u, ''));
@@ -42,10 +56,10 @@ export function transactionLines(source: unknown) {
         const childPath = `${path}/${tag}[${index + 1}]`;
         if (section && Object.keys(item).some((key) => key !== '#text' && !key.startsWith('@_'))) {
           const lines = sections.get(section) ?? [];
-          lines.push({ path: childPath, record: item });
+          lines.push({ path: childPath, record: item, ledger: sourceText(item.LEDGERNAME) || ledger });
           sections.set(section, lines);
         }
-        walk(item, childPath);
+        walk(item, childPath, ledger);
       });
     }
   }

@@ -12,8 +12,19 @@ function installerError(error: string, status: number) {
 }
 
 async function downloadInstaller({ request, env }: Context, url: URL) {
-  if (request.method !== 'GET') return installerError('Method not allowed', 405);
-  const authorization = request.headers.get('Authorization');
+  if (request.method !== 'GET' && request.method !== 'POST') return installerError('Method not allowed', 405);
+  let authorization = request.headers.get('Authorization');
+  if (request.method === 'POST') {
+    if (request.headers.get('Origin') !== url.origin) return installerError('Invalid download origin', 403);
+    if (!request.headers.get('Content-Type')?.startsWith('application/x-www-form-urlencoded')) {
+      return installerError('Invalid download request', 400);
+    }
+    const length = Number(request.headers.get('Content-Length'));
+    if (!Number.isSafeInteger(length) || length < 1 || length > 8192) return installerError('Invalid download request size', 400);
+    const token = (await request.formData()).get('access_token');
+    if (typeof token !== 'string' || !/^[\w.-]{1,4096}$/u.test(token)) return installerError('Invalid download session', 401);
+    authorization = 'Bearer ' + token;
+  }
   if (!authorization) return installerError('Sign in to download the Windows connector', 401);
   const auth = await env.TALLY_API.fetch(new Request(new URL('/api/v1/connector-download/access', url), {
     headers: { Authorization: authorization },

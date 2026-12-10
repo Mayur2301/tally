@@ -2,7 +2,7 @@ import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { ArrowRight, Building2, Database, Layers3, ListTree } from 'lucide-react';
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { sourceCollections, type SourceCollection } from '../../../packages/types/src/index.ts';
-import { sourceText, voucherSummary } from '../../../packages/tally-engine/src/inspection.ts';
+import { populatedSourceFields, sourceText, transactionLines, voucherSummary, type PopulatedSourceField } from '../../../packages/tally-engine/src/inspection.ts';
 
 type Company = { id: string; name: string };
 type Snapshot = { id: string; collection?: SourceCollection; status: string; created_at: string };
@@ -14,23 +14,17 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-function entries(value: unknown) {
-  return Array.isArray(value)
-    ? value.map((child: unknown, index) => [`Entry ${index + 1}`, child] as const)
-    : Object.entries(object(value)).filter(([key]) => key !== '#text' && !key.startsWith('@_'));
-}
-
-function TreeField({ name, value }: { name: string; value: unknown }) {
-  const [open, setOpen] = useState(false);
-  const children = entries(value);
+function TreeField({ field, initiallyOpen = false }: { field: PopulatedSourceField; initiallyOpen?: boolean }) {
+  const [open, setOpen] = useState(initiallyOpen);
+  const { name, text, children, isList } = field;
   const title = name.replace(/\.LIST$/u, '').replaceAll('_', ' ');
-  const text = sourceText(value);
-  if (!children.length) return <div className="whiteboard-field"><dt>{title}</dt><dd>{text || 'Empty'}</dd></div>;
+  if (!children.length) return <div className="whiteboard-field"><dt>{title}</dt><dd>{text}</dd></div>;
   return <div className="whiteboard-branch"><dt>
     <button type="button" className="text-button" aria-expanded={open} onClick={() => setOpen(!open)}>
       {open ? '−' : '+'} {title} ({children.length})
     </button>
-  </dt>{open && <dd>{text && <p>{text}</p>}<dl>{children.map(([key, child]) => <TreeField key={key} name={key} value={child} />)}</dl></dd>}</div>;
+  </dt>{open && <dd>{text && <p>{text}</p>}<dl>{children.map((child, index) =>
+    <TreeField key={child.name} field={child} initiallyOpen={initiallyOpen && isList && index === 0} />)}</dl></dd>}</div>;
 }
 
 function Lane({ title, icon, children }: { title: string; icon: ReactNode; children: ReactNode }) {
@@ -91,6 +85,10 @@ export default function CompanyWhiteboard({ scope, companies, list, getUrl, capt
   const matching = records.filter((row) => (!group || row.group === group) &&
     [row.title, row.group, row.party].some((value) => value.toLowerCase().includes(term)));
   const active = records.find((row) => row.index === ordinal) ?? (records.length === 1 ? records[0] : undefined);
+  const voucherSections = active && collection === 'vouchers' ? transactionLines(active.record) : undefined;
+  const fields = active ? populatedSourceFields(active.record) : [];
+  const voucherFields = voucherSections ? populatedSourceFields(Object.fromEntries(
+    [...voucherSections].map(([section, lines]) => [section, lines.map((line) => line.record)]))) : [];
   const latest = history[0];
   const pending = !!latest && ['pending', 'claimed', 'processing', 'uploading'].includes(latest.status);
 
@@ -150,8 +148,15 @@ export default function CompanyWhiteboard({ scope, companies, list, getUrl, capt
       <ArrowRight className="whiteboard-connector" size={16} aria-hidden="true" />
       <Lane title="Entries & fields" icon={<ListTree size={17} />}>
         {active ? <><strong>{active.title}</strong>
-          <dl key={`${current?.id}:${active.index}`}>{entries(active.record).map(([key, field]) =>
-            <TreeField key={key} name={key} value={field} />)}</dl>
+          <div key={`${current?.id}:${active.index}`}>
+            {voucherSections && (voucherFields.length ? <dl>{voucherFields.map((field, index) =>
+              <TreeField key={field.name} field={field} initiallyOpen={index === 0} />)}</dl>
+              : <p>No posting or allocation lines were captured. Capture the voucher period again with the latest connector.</p>)}
+            {voucherSections ? <details><summary>Populated voucher fields</summary><dl>{fields.map((field) =>
+              <TreeField key={field.name} field={field} />)}</dl></details>
+              : fields.length ? <dl>{fields.map((field) => <TreeField key={field.name} field={field} />)}</dl>
+                : <p>No populated fields in this record.</p>}
+          </div>
         </> : <p>Select a record to expand its fields and nested entries.</p>}
       </Lane>
     </div>

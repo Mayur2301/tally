@@ -71,7 +71,10 @@ class CloudError extends Error {
 async function request(path: string, body?: unknown, binary?: Uint8Array, lease?: string, contentType = xlsx) {
   if (!stored.settings.api) throw new Error('Enter the cloud API origin');
   const headers = new Headers();
-  if (path === '/poll') headers.set('X-Tally-Source-Snapshots', '1');
+  if (path === '/poll') {
+    headers.set('X-Tally-Source-Snapshots', '1');
+    headers.set('X-Tally-Connector-Version', app.getVersion());
+  }
   if (path !== '/activate') {
     if (!stored.encrypted || !safeStorage.isEncryptionAvailable()) throw new Error('Device is unpaired');
     headers.set('Authorization', 'Bearer ' + safeStorage.decryptString(Buffer.from(stored.encrypted, 'base64')));

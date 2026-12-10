@@ -1,10 +1,11 @@
-﻿import { createClient } from '@supabase/supabase-js';
+import { createClient } from '@supabase/supabase-js';
 import type { Session } from '@supabase/supabase-js';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowDownToLine, Bell, Building2, ChevronRight, CircleHelp, Database, Eye, EyeOff, FileSpreadsheet, KeyRound, LayoutDashboard, ListTree, LogOut, Menu, Monitor, Moon, Search, Settings2, Sun, Users, Wallet, X } from 'lucide-react';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { Activity, ArrowDownToLine, ArrowRight, Bell, Building2, ChevronRight, Database, Eye, EyeOff, FileBarChart, FileSpreadsheet, KeyRound, LayoutDashboard, ListTree, LogOut, Menu, Monitor, Moon, RefreshCw, Search, Settings2, Sun, Users, Wallet, X } from 'lucide-react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { additionalNativeReportIds, additionalNativeReports, voucherDetailReportIds, voucherDetailReports } from '../../../packages/types/src/index.ts';
 import './styles.css';
 
 const url = import.meta.env.VITE_SUPABASE_URL;
@@ -17,6 +18,8 @@ const auth = url && anon ? createClient(url, anon).auth : null;
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 const JobStatusChart = lazy(() => import('./JobStatusChart.tsx'));
 const SyncedReceipts = lazy(() => import('./SyncedReceipts.tsx'));
+const ReportResult = lazy(() => import('./ReportResult.tsx'));
+const AdvancedExport = lazy(() => import('./AdvancedExport.tsx'));
 const ReceiptEntry = lazy(() => import('./ReceiptEntry.tsx'));
 const CloudSnapshots = lazy(() => import('./CloudSnapshots.tsx'));
 const CompanyWhiteboard = lazy(() => import('./CompanyWhiteboard.tsx'));
@@ -26,9 +29,15 @@ const nav = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'devices', label: 'Connected devices', icon: Monitor },
   { id: 'companies', label: 'Tally companies', icon: Building2 },
-  { id: 'data', label: 'Data explorer', icon: Database },
+  { id: 'sync', label: 'Tally sync', icon: RefreshCw },
+  { id: 'data', label: 'Synced data', icon: Database },
   { id: 'whiteboard', label: 'Company whiteboard', icon: ListTree },
-  { id: 'exports', label: 'Excel exports', icon: FileSpreadsheet },
+  { id: 'entry', label: 'Receipt entry', icon: FileSpreadsheet },
+  { id: 'reports', label: 'Tally reports', icon: FileBarChart },
+  { id: 'inventory', label: 'Stock & orders', icon: ListTree },
+  { id: 'exports', label: 'Receipt workbooks', icon: FileSpreadsheet },
+  { id: 'advanced-export', label: 'Advanced export', icon: ArrowDownToLine },
+  { id: 'history', label: 'Export history', icon: ArrowDownToLine },
   { id: 'schedules', label: 'Scheduled reports', icon: Activity },
   { id: 'keys', label: 'API keys', icon: KeyRound },
   { id: 'team', label: 'Team', icon: Users },
@@ -39,9 +48,11 @@ const nav = [
 ] as const;
 type Page = typeof nav[number]['id'];
 const navigationGroups: { label: string; pages: Page[] }[] = [
-  { label: 'Workspace', pages: ['overview', 'devices', 'companies', 'data', 'whiteboard'] },
-  { label: 'Reporting', pages: ['exports', 'schedules', 'keys'] },
-  { label: 'Management', pages: ['team', 'billing', 'activity', 'settings', 'admin'] },
+  { label: 'Workspace', pages: ['overview'] },
+  { label: 'Tally integration', pages: ['devices', 'companies', 'sync'] },
+  { label: 'Data', pages: ['data', 'whiteboard', 'entry'] },
+  { label: 'Reports & exports', pages: ['reports', 'inventory', 'exports', 'advanced-export', 'history', 'schedules'] },
+  { label: 'Management', pages: ['keys', 'team', 'billing', 'activity', 'settings', 'admin'] },
 ];
 const dataOptions = [
   ['ledgers','Ledgers'], ['ledger-groups','Ledger groups'], ['vouchers','Day Book'], ['sales','Sales'],
@@ -51,6 +62,12 @@ const dataOptions = [
   ['payables','Outstanding payables'], ['trial-balance','Trial balance'], ['profit-loss','Profit and loss'], ['balance-sheet','Balance sheet'],
   ['inventory-movements','Inventory movements'], ['bill-allocations','Bill-wise vouchers'],
   ['bank-transactions','Bank ledger vouchers'], ['gst-transactions','GST ledger vouchers'],
+] as const;
+const inventoryReports = [
+  ['stock-summary', 'Stock Summary'], ['stock-movement-detail', 'Stock movements'],
+  ['sales-orders-report', 'Sales orders'], ['purchase-orders-report', 'Purchase orders'],
+  ['stock-journal-register', 'Stock Journal Register'], ['physical-stock-register', 'Physical Stock Register'],
+  ['delivery-note-register', 'Delivery Note Register'], ['receipt-note-register', 'Receipt Note Register'],
 ] as const;
 type Organisation = { role: string; organisations: { id: string; name: string } };
 type Company = { id: string; name: string; device_id: string };
@@ -203,63 +220,21 @@ function Dashboard({ session }: { session: Session }) {
   const [notice, setNotice] = useState('');
   const [issued, setIssued] = useState('');
   const [busy, setBusy] = useState(false);
-  const [downloading, setDownloading] = useState(false);
-  const [downloadProgress, setDownloadProgress] = useState({ received: 0, total: 0 });
-  const downloadDialog = useRef<HTMLDialogElement>(null);
-  const downloadController = useRef<AbortController | null>(null);
-  useEffect(() => {
-    if (downloading && !downloadDialog.current?.open) downloadDialog.current?.showModal();
-    if (!downloading && downloadDialog.current?.open) downloadDialog.current.close();
-  }, [downloading]);
-  useEffect(() => () => downloadController.current?.abort(), []);
-
-  async function downloadConnector() {
-    if (downloadController.current) return;
-    const controller = new AbortController();
-    downloadController.current = controller;
-    setDownloadProgress({ received: 0, total: 0 });
-    setDownloading(true);
-    setNotice('');
-    try {
-      const response = await fetch('/connector-download', { headers: { Authorization: 'Bearer ' + session.access_token }, signal: controller.signal });
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({}));
-        throw new Error(body.error ?? 'Connector download failed');
-      }
-      const name = response.headers.get('Content-Disposition')?.match(/filename="(TallyConnector-Setup-[\d.]+\.exe)"/u)?.[1];
-      if (!name || !response.body) throw new Error('Connector download is unavailable');
-      const size = Number(response.headers.get('X-Installer-Size'));
-      const total = Number.isSafeInteger(size) && size > 0 ? size : 0;
-      setDownloadProgress({ received: 0, total });
-      let received = 0;
-      let lastUpdate = 0;
-      const stream = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, output) {
-          received += chunk.byteLength;
-          if (received - lastUpdate >= 1024 * 1024 || received === total) {
-            lastUpdate = received;
-            setDownloadProgress({ received, total });
-          }
-          output.enqueue(chunk);
-        },
-      }));
-      const installer = await new Response(stream, { headers: { 'Content-Type': 'application/octet-stream' } }).blob();
-      if (controller.signal.aborted) return;
-      if (!installer.size || (total && installer.size !== total)) throw new Error('The installer download was incomplete. Please try again.');
-      const url = URL.createObjectURL(installer);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = name;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      setNotice('Installer sent to your browser downloads. Open it to install Tally Connector.');
-    } catch (error) { setNotice(controller.signal.aborted ? 'Connector download cancelled.' : errorText(error)); }
-    finally {
-      downloadController.current = null;
-      setDownloading(false);
-    }
+  function downloadConnector() {
+    const form = document.createElement('form');
+    form.hidden = true;
+    form.method = 'POST';
+    form.action = '/connector-download';
+    form.target = 'connector-installer-download';
+    const token = document.createElement('input');
+    token.type = 'hidden';
+    token.name = 'access_token';
+    token.value = session.access_token;
+    form.append(token);
+    document.body.append(form);
+    form.submit();
+    form.remove();
+    setNotice('Download requested. Track the installer in your browser downloads.');
   }
   const [menu, setMenu] = useState(false);
   useEffect(() => {
@@ -276,6 +251,7 @@ function Dashboard({ session }: { session: Session }) {
   const [dataset, setDataset] = useState('ledgers');
   const [previewJob, setPreviewJob] = useState<string>();
   const [viewedWorkbook, setViewedWorkbook] = useState<Job>();
+  const [viewedReport, setViewedReport] = useState<Job>();
   const datasetNeedsPeriod = !['ledgers','ledger-groups','inventory','stock-groups','cost-centres'].includes(dataset);
   const datasetNeedsLedger = ['bank-transactions','gst-transactions'].includes(dataset);
   const [dark, setDark] = useState(() => localStorage.getItem('tally-theme') === 'dark');
@@ -333,7 +309,8 @@ function Dashboard({ session }: { session: Session }) {
   const companyLabel = (id: string) => companies.data?.data.find((company) => company.id === id)?.name ?? id;
 
   function navigate(next: Page) {
-    setPage(next); setMenu(false); setNotice(''); setIssued(''); setSearch(''); setPreviewJob(undefined); setViewedWorkbook(undefined);
+    if (next === 'inventory' && !inventoryReports.some(([id]) => id === dataset)) setDataset('stock-summary');
+    setPage(next); setMenu(false); setNotice(''); setIssued(''); setSearch(''); setPreviewJob(undefined); setViewedWorkbook(undefined); setViewedReport(undefined);
     window.scrollTo(0, 0);
   }
   const latestReceiptWorkbook = jobs.data?.data.find((job) => job.status === 'completed' && job.output_format === 'xlsx');
@@ -355,7 +332,23 @@ function Dashboard({ session }: { session: Session }) {
     };
   }
   const queryError = options.error ?? companies.error ?? jobs.error ?? devices.error ?? keys.error ?? profile.error ?? members.error ?? usage.error ?? adminPlans.error ?? templates.error ?? schedules.error ?? announcements.error ?? activity.error ?? tickets.error ?? adminSupport.error ?? adminOps.error ?? previewResult.error;
-  const visibleJobs = jobs.data?.data.filter((job) => searchMatch(companyLabel(job.company_id) + ' ' + job.status));
+  const jobLabel = (job: Job) => job.dataset
+    ? (inventoryReports.find(([id]) => id === job.dataset)?.[1] ?? dataOptions.find(([id]) => id === job.dataset)?.[1] ??
+      (Object.hasOwn(voucherDetailReports, job.dataset) ? voucherDetailReports[job.dataset as keyof typeof voucherDetailReports] : job.dataset.replaceAll('-', ' ')))
+    : 'Receipt workbook';
+  const isReport = (job: Job) => !!job.dataset && job.dataset !== 'source-snapshot';
+  const visibleJobs = jobs.data?.data.filter((job) =>
+    (page !== 'reports' || isReport(job)) && (page !== 'inventory' || inventoryReports.some(([id]) => id === job.dataset)) &&
+    searchMatch([companyLabel(job.company_id), jobLabel(job), job.status].join(' ')));
+  const syncJobs = jobs.data?.data.filter((job) => job.dataset === 'source-snapshot' || job.dataset === 'customer-ledgers') ?? [];
+  const pendingSync = syncJobs.filter((job) => ['pending', 'claimed', 'processing', 'uploading'].includes(job.status)).length;
+  const filterable = ['devices', 'companies', 'history', 'keys', 'team'].includes(page);
+  const workflow = [
+    { page: 'devices', label: 'Connect TallyPrime', description: 'Pair a Windows connector and check its Tally connection.', icon: Monitor },
+    { page: 'companies', label: 'Authorise companies', description: 'Choose which Tally companies the workspace can sync.', icon: Building2 },
+    { page: 'sync', label: 'Sync from Tally', description: 'Capture company collections and track sync progress.', icon: RefreshCw },
+    { page: 'reports', label: 'Fetch Tally reports', description: 'Request a report for a company and date range.', icon: FileBarChart },
+  ] as const;
   const metrics = [
     { label: 'Authorised companies', value: companies.data?.data.length, icon: Building2 },
     { label: 'Active devices', value: devices.data?.data.filter((device) => !device.revoked_at).length, icon: Monitor },
@@ -364,30 +357,40 @@ function Dashboard({ session }: { session: Session }) {
   const jobStatusCounts = Array.from((jobs.data?.data ?? []).reduce((counts, job) =>
     counts.set(job.status, (counts.get(job.status) ?? 0) + 1), new Map<string, number>()),
   ([status, count]) => ({ status, count }));
-  const history = <Panel title="Export history">
-    {jobs.isLoading ? <p>Loading exports...</p> : visibleJobs?.length ? <div className="table-scroll"><table><thead><tr><th>Company</th><th>Requested</th><th>Status</th><th>Action</th></tr></thead>
-      <tbody>{visibleJobs.map((job) => <tr key={job.id}><td>{companyLabel(job.company_id)}</td><td>{formatDate(job.created_at)}</td><td><Status status={job.status} /></td>
+  const history = <Panel title={page === 'inventory' ? 'Stock and order requests' : page === 'reports' ? 'Report requests' : 'Export history'}>
+    {jobs.isLoading ? <p>Loading exports...</p> : visibleJobs?.length ? <div className="table-scroll"><table><thead><tr><th>Company</th><th>Report or dataset</th><th>Requested</th><th>Status</th><th>Action</th></tr></thead>
+      <tbody>{visibleJobs.map((job) => <tr key={job.id}><td>{companyLabel(job.company_id)}</td>
+      <td>{jobLabel(job)}</td>
+      <td>{formatDate(job.created_at)}</td><td><Status status={job.status} /></td>
       <td>{job.status === 'completed' ? <div className="inline">
         {job.output_format === 'xlsx' && <button className="text-button" onClick={() => viewWorkbook(job)}>View synced data</button>}
+        {isReport(job) && <button className="text-button" onClick={() => {
+          setViewedReport(job);
+          window.scrollTo(0, 0);
+        }}>View report</button>}
         <button className="text-button" disabled={busy} onClick={() => void run(async () => {
         const { url } = await api<{ url: string }>(session, '/exports/' + job.id + orgQuery);
         window.location.assign(url);
-      })}>Download</button></div> : ['pending','claimed','processing','uploading'].includes(job.status) ? <button className="text-button" disabled={busy}
+      })}>{isReport(job) ? 'Download JSON' : 'Download'}</button></div> : ['pending','claimed','processing','uploading'].includes(job.status) ? <button className="text-button" disabled={busy}
         onClick={() => void run(async () => { await api(session, '/jobs/' + job.id + '/cancel' + orgQuery, { method: 'POST' }); await jobs.refetch(); })}>Cancel</button> : null}</td>
       </tr>)}</tbody></table></div> : <p>No matching exports.</p>}
   </Panel>;
+  const reportResult = viewedReport && <Panel title={`${jobLabel(viewedReport)} · ${companyLabel(viewedReport.company_id)}`}>
+    <Suspense fallback={<p role="status">Opening report…</p>}>
+      <ReportResult key={viewedReport.id} id={viewedReport.id} scope={`${session.user.id}:${orgId}`} label={jobLabel(viewedReport)}
+        company={companyLabel(viewedReport.company_id)}
+        getUrl={async () => (await api<{ url: string }>(session, '/exports/' + viewedReport.id + orgQuery)).url} />
+    </Suspense>
+  </Panel>;
   return <div className={`workspace ${menu ? 'menu-open' : ''}`}>
-    <dialog ref={downloadDialog} className="connector-download-dialog" aria-labelledby="connector-download-title"
-      onCancel={(event) => { event.preventDefault(); downloadController.current?.abort(); }}>
-      <div className="connector-download-icon"><ArrowDownToLine size={24} aria-hidden="true" /></div>
-      <h2 id="connector-download-title">Downloading Tally Connector</h2>
-      <p>{downloadProgress.total
-        ? `${(downloadProgress.received / 1048576).toFixed(1)} of ${(downloadProgress.total / 1048576).toFixed(1)} MB`
-        : downloadProgress.received ? `${(downloadProgress.received / 1048576).toFixed(1)} MB downloaded` : 'Preparing the Windows installer…'}</p>
-      <progress aria-label="Installer download progress" max={downloadProgress.total || 1}
-        value={downloadProgress.total ? Math.min(downloadProgress.received, downloadProgress.total) : undefined} />
-      <button type="button" className="secondary" onClick={() => downloadController.current?.abort()}>Cancel download</button>
-    </dialog>
+    <iframe hidden title="Connector installer download" name="connector-installer-download" onLoad={(event) => {
+      const response = event.currentTarget.contentDocument?.body?.textContent;
+      if (!response) return;
+      try {
+        const result = JSON.parse(response) as { error?: unknown };
+        if (typeof result.error === 'string') setNotice(result.error);
+      } catch { /* The browser handles the installer attachment. */ }
+    }} />
     {menu && <button type="button" className="navigation-backdrop" aria-label="Close navigation" onClick={() => setMenu(false)} />}
     <aside id="workspace-navigation" className="workspace-sidebar">
       <div className="sidebar-header"><div className="brand"><FileSpreadsheet size={20} /> Tally Workspace</div>
@@ -395,7 +398,7 @@ function Dashboard({ session }: { session: Session }) {
       </div>
       <nav aria-label="Workspace">{navigationGroups.map(({ label, pages }) => {
         const items = nav.filter(({ id }) => pages.includes(id) &&
-          (id === 'admin' ? profile.data?.platform_admin : isOwner || !['devices', 'keys', 'team', 'schedules', 'whiteboard'].includes(id)));
+          (id === 'admin' ? profile.data?.platform_admin : isOwner || !['devices', 'sync', 'keys', 'team', 'schedules', 'whiteboard'].includes(id)));
         return items.length > 0 && <div key={label} className="navigation-group">
           <p className="navigation-label">{label}</p>
           {items.map(({ id, label, icon: Icon }) => <button key={id} className={id === page ? 'nav-active' : ''}
@@ -403,13 +406,14 @@ function Dashboard({ session }: { session: Session }) {
         </div>;
       })}</nav>
       <div className="sidebar-bottom">{workspaceConnectorDownload ?
-        <button disabled={downloading} onClick={() => void downloadConnector()}><ArrowDownToLine size={17} />{downloading ? 'Downloading…' : 'Download connector'}</button> :
+        <button type="button" onClick={downloadConnector}><ArrowDownToLine size={17} /> Download connector</button> :
         connectorUrl && <a href={connectorUrl}><ArrowDownToLine size={17} /> Download connector</a>}
         <button onClick={() => { void auth?.signOut(); queryClient.clear(); }}><LogOut size={17} aria-hidden="true" /> Sign out</button></div>
     </aside>
     <div className="body"><header className="topbar"><button className="icon-button menu-button" aria-label="Toggle sidebar" aria-expanded={menu}
       aria-controls="workspace-navigation" onClick={() => setMenu(!menu)}><Menu size={20} /></button>
-      <form className="search" role="search" onSubmit={(event) => event.preventDefault()}><Search size={17} /><input aria-label="Filter current page" placeholder="Filter current page" value={search} onChange={(event) => setSearch(event.target.value)} /></form>
+      <div className="topbar-context">{selected?.organisations.name ?? 'Tally Workspace'}</div>
+      {filterable && <form className="search" role="search" onSubmit={(event) => event.preventDefault()}><Search size={17} /><input aria-label="Filter current page" placeholder="Filter current page" value={search} onChange={(event) => setSearch(event.target.value)} /></form>}
       <button className="icon-button" aria-label="Toggle theme" onClick={() => setDark(!dark)}>{dark ? <Sun size={19} /> : <Moon size={19} />}</button>
       <span className="avatar" title={session.user.email}>{session.user.email?.slice(0, 1).toUpperCase() ?? 'U'}</span>
     </header>
@@ -423,7 +427,7 @@ function Dashboard({ session }: { session: Session }) {
       {notice && <p role="status" className="notice">{notice}</p>}
       {issued && <div className="notice" role="status"><code>{issued}</code><button className="secondary" onClick={() => void navigator.clipboard.writeText(issued).then(() => setNotice('Copied')).catch(() => setNotice('Copy manually from the displayed value'))}>Copy</button></div>}
       {options.isLoading && <p role="status">Loading workspace...</p>}
-      {options.isSuccess && (!selected || page === 'overview') && <Panel title={selected ? 'Add an organisation' : 'Create your first organisation'}>
+      {options.isSuccess && (!selected || page === 'settings') && <Panel title={selected ? 'Add an organisation' : 'Create your first organisation'}>
         <form className="inline" onSubmit={onSubmit(async (data) => {
           const result = await api<{ id: string }>(session, '/organisations', { method: 'POST', body: JSON.stringify({ name: data.get('name') }) });
           await cache.invalidateQueries({ queryKey: ['organisations'] }); setOrg(result.id);
@@ -431,13 +435,21 @@ function Dashboard({ session }: { session: Session }) {
       </Panel>}
       {selected && page === 'overview' && <>
         <div className="cards">{metrics.map(({ label, value, icon: Icon }) => <div className="panel metric" key={label}><Icon size={20} /><p>{label}</p><strong>{value ?? '—'}</strong></div>)}</div>
+        <Panel title="Tally workflow">
+          <div className="workflow-grid">{workflow.filter((step) => isOwner || (step.page !== 'devices' && step.page !== 'sync')).map(({ page: target, label, description, icon: Icon }) =>
+            <button className="workflow-link" type="button" key={target} onClick={() => navigate(target)}>
+              <span className="workflow-icon"><Icon size={19} aria-hidden="true" /></span>
+              <span><strong>{label}</strong><small>{description}</small></span>
+              <ArrowRight size={16} aria-hidden="true" />
+            </button>)}</div>
+        </Panel>
         {jobStatusCounts.length > 0 && <Panel title="Recent jobs by status">
           <Suspense fallback={<p>Loading job chart...</p>}><JobStatusChart counts={jobStatusCounts} /></Suspense>
         </Panel>}
-        {isOwner && <Panel title="Connect TallyPrime"><p className="helper"><CircleHelp size={16} /> Pair a Windows device, then authorise the companies you want to export.</p><button className="primary" onClick={() => navigate('devices')}>Manage devices</button></Panel>}
-        {history}
+        <button className="secondary" onClick={() => navigate('history')}>Open export history</button>
       </>}
       {selected && page === 'devices' && isOwner && <Panel title="Paired devices">
+        <p className="section-intro">Open TallyPrime on the connector PC. In the connector, paste an activation code to pair, then run Test &amp; discover.</p>
         <button className="primary" disabled={busy} onClick={() => void run(async () => {
           const result = await api<{ code: string }>(session, `/organisations/${orgId}/activation-codes`, { method: 'POST' });
           setIssued(result.code); setNotice('The activation code expires in 10 minutes and can be used once.');
@@ -479,8 +491,14 @@ function Dashboard({ session }: { session: Session }) {
             await cache.invalidateQueries({ queryKey: ['whiteboard-snapshots', orgId] });
           })} />
       </Suspense>}
-      {selected && page === 'data' && <>
-        {isOwner && <Panel title="Cloud source snapshots"><Suspense fallback={<p role="status">Loading snapshots...</p>}>
+      {selected && isOwner && page === 'sync' && <>
+        <div className="sync-summary">
+          <div><strong>{pendingSync ? `${pendingSync} sync request${pendingSync === 1 ? '' : 's'} in progress` : 'No sync requests in progress'}</strong>
+            <p>Keep TallyPrime and the paired connector running while requests complete.</p></div>
+          <button className="secondary" onClick={() => navigate('devices')}>Check connector</button>
+          <button className="secondary" onClick={() => navigate('data')}>Open synced data</button>
+        </div>
+        <Panel title="Cloud source snapshots"><Suspense fallback={<p role="status">Loading snapshots...</p>}>
           <CloudSnapshots key={orgId} companies={companies.data?.data ?? []}
             jobs={jobs.data?.data.filter((job) => job.dataset === 'source-snapshot') ?? []} busy={busy}
             getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url}
@@ -492,7 +510,9 @@ function Dashboard({ session }: { session: Session }) {
               });
               await jobs.refetch();
             })} />
-        </Suspense></Panel>}
+        </Suspense></Panel>
+      </>}
+      {selected && page === 'data' && <>
         <Panel title="Customer ledgers">
           <CustomerLedgers key={orgId} companies={companies.data?.data ?? []} jobs={jobs.data?.data ?? []}
             getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url}
@@ -502,11 +522,6 @@ function Dashboard({ session }: { session: Session }) {
               await jobs.refetch();
             })} busy={busy} />
         </Panel>
-        <Panel title="Visual receipt entry">
-          <Suspense fallback={<p role="status">Loading receipt entry...</p>}>
-            <ReceiptEntry key={orgId} companies={companies.data?.data ?? []} />
-          </Suspense>
-        </Panel>
         <Panel title="Synced receipts">
           {viewedWorkbook ? <>
             <p>{companyLabel(viewedWorkbook.company_id)} · Export requested {formatDate(viewedWorkbook.created_at)}</p>
@@ -515,9 +530,18 @@ function Dashboard({ session }: { session: Session }) {
                 getUrl={async () => (await api<{ url: string }>(session, '/exports/' + viewedWorkbook.id + orgQuery)).url} />
             </Suspense>
           </> : latestReceiptWorkbook ? <button className="primary" onClick={() => viewWorkbook(latestReceiptWorkbook)}>View latest receipt export</button> :
-            <p>Request an XLSX receipt export in Excel exports. Its data will appear here after the connector completes it.</p>}
+            <button className="secondary" onClick={() => navigate('exports')}>Request a receipt workbook</button>}
         </Panel>
-        <Panel title="Request a Tally dataset"><form className="export-form" onSubmit={onSubmit(async (data) => {
+      </>}
+      {selected && page === 'entry' && <Panel title="Visual receipt entry">
+        <Suspense fallback={<p role="status">Loading receipt entry...</p>}>
+          <ReceiptEntry key={orgId} companies={companies.data?.data ?? []} />
+        </Suspense>
+      </Panel>}
+      {selected && (page === 'reports' || page === 'inventory') && <>
+        <Panel title={page === 'inventory' ? 'Fetch a stock or order report' : 'Fetch Tally reports and datasets'}>
+          {page === 'inventory' && <p className="section-intro">Select a company and period to fetch stock balances, movement lines or order vouchers from TallyPrime.</p>}
+          <form className="export-form" onSubmit={onSubmit(async (data) => {
           const query = new URLSearchParams({ organisation_id: orgId!, company_id: String(data.get('company')) });
           if (datasetNeedsPeriod) {
             query.set('from', String(data.get('from')));
@@ -525,17 +549,46 @@ function Dashboard({ session }: { session: Session }) {
           }
           if (datasetNeedsLedger) query.set('ledger', String(data.get('ledger')));
           await api(session, '/' + dataset + '?' + query, { headers: { 'Idempotency-Key': crypto.randomUUID() } });
-          await jobs.refetch(); setNotice('Dataset queued. Download its JSON from Export history when ready.');
+          await jobs.refetch(); setNotice('Request queued. Open the result below when it completes.');
         })}>
           <label>Company<select name="company" required><option value="">Select a company</option>
             {companies.data?.data.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}</select></label>
-          <label>Dataset<select value={dataset} onChange={(event) => setDataset(event.target.value)}>
-            {dataOptions.map(([value, name]) => <option key={value} value={value}>{name}</option>)}</select></label>
+          <label>Report or dataset<select value={dataset} onChange={(event) => setDataset(event.target.value)}>
+            {page === 'inventory' ? inventoryReports.map(([value, name]) => <option key={value} value={value}>{name}</option>) : <>
+            <optgroup label="Reports and datasets">{dataOptions.map(([value, name]) => <option key={value} value={value}>{name}</option>)}</optgroup>
+            <optgroup label="Additional native reports">{additionalNativeReportIds.map((value) =>
+              <option key={value} value={value}>{value === 'receipt-register' ? 'Receipt register' : additionalNativeReports[value]}</option>)}</optgroup>
+            <optgroup label="Voucher detail reports">{voucherDetailReportIds.map((value) =>
+              <option key={value} value={value}>{voucherDetailReports[value]}</option>)}</optgroup>
+            </>}
+          </select></label>
           {datasetNeedsPeriod && <><label>From<input required type="date" name="from" /></label><label>To<input required type="date" name="to" /></label></>}
           {datasetNeedsLedger && <label>Exact ledger name<input required name="ledger" maxLength={256} /></label>}
-          <button className="primary" disabled={busy || !companies.data?.data.length}>Request dataset</button>
-        </form></Panel>{history}
+          <button className="primary" disabled={busy || !companies.data?.data.length}>Queue request</button>
+        </form>
+        {page === 'inventory' && <div className="inline">
+          {isOwner && <button className="secondary" onClick={() => navigate('sync')}>Capture vouchers for order trace</button>}
+          <button className="secondary" onClick={() => navigate('advanced-export')}>Choose custom export fields</button>
+        </div>}
+        </Panel>{reportResult}{history}
       </>}
+      {selected && page === 'history' && <>{reportResult}{history}</>}
+      {selected && page === 'advanced-export' && <Suspense fallback={<p role="status">Loading advanced export…</p>}>
+        <AdvancedExport key={orgId} scope={`${session.user.id}:${orgId}`}
+          list={async (offset, limit) => {
+            const { data } = await api<List<Job>>(session, `/jobs${orgQuery}&offset=${offset}&limit=${limit}`);
+            return {
+              more: data.length === limit,
+              sources: data.filter((job) => job.status === 'completed' && job.dataset && job.output_format === 'json')
+                .map((job) => ({
+                  id: job.id, companyId: job.company_id, company: companyLabel(job.company_id),
+                  label: job.collection ? job.collection.replaceAll('-', ' ') : jobLabel(job),
+                  companyMaster: job.dataset === 'source-snapshot' && job.collection === 'company', createdAt: job.created_at,
+                })),
+            };
+          }}
+          getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url} />
+      </Suspense>}
       {selected && page === 'exports' && <>
         <Panel title="Request a receipt workbook"><form className="export-form" onSubmit={onSubmit(async (data) => {
           const contains = String(data.get('ledger_filter') ?? '').trim();
@@ -637,7 +690,7 @@ function Dashboard({ session }: { session: Session }) {
             {isOwner && <button className="secondary" disabled={busy} onClick={() => void run(async () => {
               await api(session, `/organisations/${orgId}/templates/${item.id}`, { method: 'DELETE' }); await templates.refetch();
             })}>Delete</button>}</li>)}
-        </ul></Panel>}{history}
+        </ul></Panel>}<button className="secondary" onClick={() => navigate('history')}>Open export history</button>
       </>}
       {selected && isOwner && page === 'schedules' && <Panel title="Recurring receipt workbooks">
         <p>Jobs are queued in UTC for the selected lookback period. Professional and Enterprise plans include scheduling.</p>
