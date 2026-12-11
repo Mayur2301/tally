@@ -33,16 +33,39 @@ const masterFetch: Partial<Record<SourceCollection, string>> = {
   'stock-items': 'Name, Parent, GUID, AlterID, BaseUnits, OpeningBalance, OpeningValue, ClosingBalance, ClosingValue',
 };
 
-// Voucher header and accounting lines. On a 4,600-ledger company one day took 0.2 seconds and 352 KiB.
-const voucherSnapshotFetch = [
-  'Date', 'VoucherTypeName', 'VoucherNumber', 'GUID', 'AlterID', 'PartyLedgerName', 'Narration',
+// Voucher header and accounting lines: the fields receipt exports, dataset filters and voucher inspection read.
+// On a company with 6,888 vouchers a busy day (69 vouchers) returned 1.2 seconds and 2.7 MiB.
+const voucherFetch = [
+  'Date', 'VoucherTypeName', 'VoucherNumber', 'GUID', 'MasterID', 'AlterID', 'PartyLedgerName', 'Narration',
+  'Reference', 'IsCancelled', 'IsOptional', 'IsInvoice',
   'AllLedgerEntries.*', 'AllLedgerEntries.BillAllocations.*', 'AllLedgerEntries.BankAllocations.*',
-].join(',');
-// Stock lines made the same day 3 MiB and hung Tally on a heavier day (10 Sep). Request them only for reports that
-// need them. Explicit inventory field names hung Tally, so keep the wildcard form that was tested.
+];
+// Stock lines roughly double the size, so they are requested only for datasets and reports that use them.
 const voucherInventoryFetch = [
   'AllInventoryEntries.*', 'AllInventoryEntries.BatchAllocations.*', 'AllInventoryEntries.AccountingAllocations.*',
-].join(',');
+];
+const inventoryDatasets = new Set<Dataset>(['vouchers', 'sales', 'purchases', 'debit-notes', 'credit-notes', 'inventory-movements']);
+const voucherDateKey = '($$YearOfDate:$Date * 10000 + $$MonthOfDate:$Date * 100 + $$DayOfDate:$Date)';
+const dayMs = 86_400_000;
+// One voucher request covers one day, so a long range is many quick requests. This cap keeps a cloud job inside its
+// five-minute lease (a busy day took about 1.5 seconds including the period check).
+const maxVoucherDays = 92;
+
+// TallyPrime in Educational mode accepts only the 1st, 2nd and 31st of a month as a report date. For any other date it
+// silently ignores the period, so a request for 10 September returned all 6,888 vouchers of the year and Tally stopped
+// responding. This is the nearest period around the day whose ends Tally accepts; a filter then narrows it to the day.
+function educationalPeriod(day: string): DateRange {
+  const date = new Date(`${day}T00:00:00Z`);
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  if ([1, 2, 31].includes(date.getUTCDate())) return { from: day, to: day };
+  const iso = (time: number) => new Date(time).toISOString().slice(0, 10);
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  return {
+    from: iso(Date.UTC(year, month, 2)),
+    to: lastDay === 31 ? iso(Date.UTC(year, month, 31)) : iso(Date.UTC(year, month + 1, 1)),
+  };
+}
 
 function envelope(type: 'Data' | 'Collection', id: string, variables: string, tdl = '') {
   return '<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST>' +
@@ -230,14 +253,10 @@ function dateVariables(period: DateRange) {
     `<SVTODATE TYPE="Date">${period.to.replaceAll('-', '')}</SVTODATE>`;
 }
 
-function dayBookVariables(period: DateRange) {
-  const date = period.from.replaceAll('-', '');
-  return dateVariables(period) + (period.from === period.to ? `<SVCURRENTDATE TYPE="Date">${date}</SVCURRENTDATE>` : '');
-}
-
 export class TallyClient {
   private readonly endpoint: URL;
   private readonly timeoutMs: number;
+  private readonly acceptedPeriods = new Map<string, boolean>();
 
   constructor(host = '127.0.0.1', port = 9000, timeoutMs = 120_000) {
     if (!/^(?:[a-z0-9][a-z0-9.-]*|\[[a-f0-9:]+\])$/iu.test(host) ||
@@ -291,16 +310,75 @@ export class TallyClient {
     return `<SVCURRENTCOMPANY TYPE="String">${escapeXml(company)}</SVCURRENTCOMPANY>`;
   }
 
-  /** Voucher records for a range, requested one day at a time so Tally never builds a large response. Capped so a job finishes within its lease. */
-  async voucherRecords(company: string, period: DateRange, inventory = false): Promise<Xml[]> {
-    const records: Xml[] = [];
+  /** Whether Tally applies this period as given. It answers with the period it actually uses, without exporting vouchers. */
+  private async acceptsPeriod(selection: string, period: DateRange): Promise<boolean> {
+    const key = `${selection}|${period.from}|${period.to}`;
+    const known = this.acceptedPeriods.get(key);
+    if (known !== undefined) return known;
+    const id = 'Tally Workspace Period';
+    const tdl = '<TDL><TDLMESSAGE>' +
+      `<COLLECTION NAME="${id}"><TYPE>Company</TYPE><FETCH>Name</FETCH>` +
+      '<COMPUTE>WorkspaceFrom: ##SVFromDate</COMPUTE><COMPUTE>WorkspaceTo: ##SVToDate</COMPUTE></COLLECTION>' +
+      '</TDLMESSAGE></TDL>';
+    const [record] = responseRecords(await this.send(envelope('Collection', id, selection + dateVariables(period), tdl)), 'COMPANY');
+    const accepted = value(record?.WORKSPACEFROM) === period.from.replaceAll('-', '') &&
+      value(record?.WORKSPACETO) === period.to.replaceAll('-', '');
+    this.acceptedPeriods.set(key, accepted);
+    return accepted;
+  }
+
+  /**
+   * One day's vouchers. Tally builds the whole response in memory before it replies and stops responding while it does,
+   * so every voucher request covers a single day, enforced inside Tally by a date filter, and never a period Tally ignored.
+   */
+  private async vouchersForDay(selection: string, day: string, inventory: boolean) {
+    let period: DateRange = { from: day, to: day };
+    if (!(await this.acceptsPeriod(selection, period))) {
+      period = educationalPeriod(day);
+      if (!(await this.acceptsPeriod(selection, period))) {
+        throw new Error(`Tally did not accept ${day} as a report date, so no vouchers were requested. ` +
+          'Requesting them anyway would make Tally return every voucher in the company.');
+      }
+    }
+    const date = day.replaceAll('-', '');
+    const id = 'Tally Workspace Vouchers';
+    const fetch = [...voucherFetch, ...(inventory ? voucherInventoryFetch : [])].join(',');
+    const tdl = '<TDL><TDLMESSAGE>' +
+      `<COLLECTION NAME="${id}"><TYPE>Voucher</TYPE><FETCH>${fetch}</FETCH><FILTER>WorkspaceVoucherDay</FILTER></COLLECTION>` +
+      `<SYSTEM TYPE="Formulae" NAME="WorkspaceVoucherDay">${voucherDateKey} = ${date}</SYSTEM>` +
+      '</TDLMESSAGE></TDL>';
+    const xml = await this.send(envelope('Collection', id, selection + dateVariables(period), tdl));
+    const { body, status } = decodeResponse(xml);
+    const data = object(body?.DATA);
+    if (status !== '1' || !data || !Object.hasOwn(data, 'COLLECTION')) {
+      throw new Error('Tally did not return a successful source collection');
+    }
+    const records = list(object(data.COLLECTION)?.VOUCHER).map((record) => {
+      const node = object(record);
+      if (!node) throw new Error('Unsupported source record layout');
+      return node;
+    });
+    if (records.some((record) => value(record.DATE) !== date)) {
+      throw new Error('Tally returned vouchers outside the requested period or without a verifiable date');
+    }
+    return { xml, records };
+  }
+
+  private async vouchersForPeriod(selection: string, period: DateRange, inventory: boolean): Promise<Xml[]> {
     const last = Date.parse(period.to);
-    if (!(last - Date.parse(period.from) < 62 * 86_400_000)) throw new Error('Choose a period of at most 62 days for this report');
-    for (let day = Date.parse(period.from); day <= last; day += 86_400_000) {
-      const date = new Date(day).toISOString().slice(0, 10);
-      records.push(...(await this.sourceSnapshot(company, 'vouchers', { from: date, to: date }, inventory)).records);
+    if (!(last - Date.parse(period.from) < maxVoucherDays * dayMs)) {
+      throw new Error(`Choose a period of at most ${maxVoucherDays} days. Vouchers are read from Tally one day at a time.`);
+    }
+    const records: Xml[] = [];
+    for (let time = Date.parse(period.from); time <= last; time += dayMs) {
+      records.push(...(await this.vouchersForDay(selection, new Date(time).toISOString().slice(0, 10), inventory)).records);
     }
     return records;
+  }
+
+  /** Voucher records for a range, read one day at a time so Tally never builds a large response. */
+  async voucherRecords(company: string, period: DateRange, inventory = false): Promise<Xml[]> {
+    return this.vouchersForPeriod(await this.companySelection(company), periodSchema.parse(period), inventory);
   }
 
   async sourceSnapshot(company: string, collection: SourceCollection, dates?: DateRange, inventory = false) {
@@ -308,36 +386,14 @@ export class TallyClient {
     const type = sourceCollections[collection];
     const period = collection === 'vouchers' ? periodSchema.parse(dates) : undefined;
     if (!period && dates) throw new Error('Only voucher snapshots accept a date range');
-    // About 3 MiB of XML per day on a mid-sized company. A month made Tally build roughly 90 MiB in memory and stop
-    // responding, so multi-day requests are refused before Tally is contacted. Use voucherRecords for a range.
+    // A single snapshot covers one day: a month was about 90 MiB of XML on a mid-sized company. Multi-day requests are
+    // refused before Tally is contacted. Use voucherRecords for a range.
     if (period && period.from !== period.to) {
       throw new Error('Capture vouchers one day at a time. Larger ranges make Tally stop responding.');
     }
     const selection = await this.companySelection(company);
     if (period) {
-      // Tally limits a Voucher collection to SVFROMDATE..SVTODATE itself. Adding a TDL date FILTER, or fetching every
-      // field with *, made Tally build all vouchers in the company first: over 80 seconds for one day on a large
-      // company, ending in a Tally crash. Do not add a FILTER here, and test field lists on one day before widening.
-      const id = 'Tally Workspace Vouchers';
-      const tdl = `<TDL><TDLMESSAGE><COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>${voucherSnapshotFetch}${inventory ? "," + voucherInventoryFetch : ""}</FETCH></COLLECTION></TDLMESSAGE></TDL>`;
-      const xml = await this.send(envelope('Collection', id, selection + dateVariables(period), tdl));
-      const { body, status } = decodeResponse(xml);
-      const data = object(body?.DATA);
-      if (status !== '1' || !data || !Object.hasOwn(data, 'COLLECTION')) {
-        throw new Error('Tally did not return a successful source collection');
-      }
-      const nodes = object(data.COLLECTION);
-      const records = list(nodes?.VOUCHER).map((record) => {
-        const node = object(record);
-        if (!node) throw new Error('Unsupported source record layout');
-        return node;
-      });
-      const from = period.from.replaceAll('-', '');
-      const to = period.to.replaceAll('-', '');
-      if (records.some((record) => {
-        const date = value(record.DATE);
-        return !/^\d{8}$/u.test(date) || date < from || date > to;
-      })) throw new Error('Tally returned vouchers outside the requested period or without a verifiable date');
+      const { xml, records } = await this.vouchersForDay(selection, period.from, inventory);
       return {
         company, collection, period, sourceType: type, records, xml,
         sha256: createHash('sha256').update(xml, 'utf8').digest('hex'),
@@ -396,7 +452,7 @@ export class TallyClient {
     }
     const period = periodSchema.parse(dates);
     if (dataset === 'stock-movement-detail') {
-      const records = await this.voucherRecords(name, period, true);
+      const records = await this.vouchersForPeriod(selection, period, true);
       const evidence = inventoryEvidence(records);
       const data = evidence.movements.map(({ ordinal, voucher, ...line }) => ({
         date: voucher.date, voucherType: voucher.type, voucherNumber: voucher.number, party: voucher.party,
@@ -405,7 +461,7 @@ export class TallyClient {
       return { company: name, dataset, period, data, layout: 'stock-movements', accounting_status: 'unreconciled' };
     }
     if (Object.hasOwn(voucherDetailSections, dataset)) {
-      const records = await this.voucherRecords(name, period, dataset !== 'bank-allocation-report');
+      const records = await this.vouchersForPeriod(selection, period, dataset !== 'bank-allocation-report');
       const section = voucherDetailSections[dataset as keyof typeof voucherDetailSections];
       const data = records.flatMap((record) =>
         (transactionLines(record).get(section) ?? []).map((line) => ({
@@ -416,6 +472,12 @@ export class TallyClient {
     }
     const variables = selection + dateVariables(period);
     if (Object.hasOwn(nativeReportForDataset, dataset)) {
+      // A native report cannot be narrowed by a filter, so a period Tally would ignore is refused rather than reported
+      // silently for a different period.
+      if (!(await this.acceptsPeriod(selection, period))) {
+        throw new Error(`Tally did not accept ${period.from} to ${period.to} as report dates, so the report was not requested. ` +
+          'TallyPrime in Educational mode accepts only the 1st, 2nd and 31st of a month.');
+      }
       const report = nativeReportForDataset[dataset as keyof typeof nativeReportForDataset];
       const xml = await this.send(envelope('Data', report, variables));
       const emptyEnvelope = /^\s*<ENVELOPE>\s*<\/ENVELOPE>\s*$/iu.test(xml);
@@ -429,7 +491,7 @@ export class TallyClient {
       }
       if (emptyEnvelope && (dataset === 'sales-orders-report' || dataset === 'purchase-orders-report')) {
         const kind = dataset === 'sales-orders-report' ? 'Sales Order' : 'Purchase Order';
-        const source = { records: await this.voucherRecords(name, period, true) };
+        const source = { records: await this.vouchersForPeriod(selection, period, true) };
         const { records: types } = await this.sourceSnapshot(name, 'voucher-types');
         const supported = orderVoucherTypes(kind, types);
         const data = source.records.filter((row) => supported.has(voucherSummary(row).type.toLowerCase()));
@@ -447,7 +509,9 @@ export class TallyClient {
         !projectionDatasets.some((item) => item === dataset)) throw new Error('Unsupported dataset');
     const selectedLedger = dataset === 'bank-transactions' || dataset === 'gst-transactions' ? companyName.parse(ledger) : undefined;
     const type = voucherType ? companyName.parse(voucherType) : voucherTypeForDataset[dataset as keyof typeof voucherTypeForDataset];
-    const rows = responseRecords(await this.send(envelope('Data', 'DayBook', selection + dayBookVariables(period))), 'VOUCHER');
+    // Read day by day rather than through the native Day Book, which exports every field (about 126 KB per voucher) for
+    // the whole period in one response and ignores the dates in Educational mode.
+    const rows = await this.vouchersForPeriod(selection, period, inventoryDatasets.has(dataset));
     const seen = new Map<string, Xml>();
     for (const row of rows) {
       const date = isoDate(row.DATE);
@@ -474,7 +538,7 @@ export class TallyClient {
       openingBalance: value(row.OPENINGBALANCE),
       closingBalance: value(row.CLOSINGBALANCE),
     }));
-    const vouchers = responseRecords(await this.send(envelope('Data', 'DayBook', selection + dayBookVariables(period))), 'VOUCHER');
+    const vouchers = await this.vouchersForPeriod(selection, period, false);
     return { company: { name: company }, period, voucherType, ledgers, receipts: uniqueReceipts(vouchers, period, voucherType) };
   }
 }

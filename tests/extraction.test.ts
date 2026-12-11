@@ -11,7 +11,7 @@ import ExcelJS from 'exceljs';
 import { receiptTotals, reconcile, writeWorkbook } from '../packages/report-engine/src/index.ts';
 import { receiptCsv } from '../packages/report-engine/src/formats.ts';
 import { TallyClient } from '../packages/tally-engine/src/index.ts';
-import { fixture, mockTally } from './mock-tally.ts';
+import { fixture, fixtureVouchers, mockTally, periodResponse, requestedDay, voucherCollection } from './mock-tally.ts';
 
 const period = { from: '2026-04-01', to: '2026-04-30' };
 const run = promisify(execFile);
@@ -115,16 +115,17 @@ test('runs the CLI against the synthetic server', async (t) => {
 });
 
 test('deduplicates identical GUIDs and rejects conflicting snapshots', async (t) => {
-  const voucherXml = fixture('daybook.xml');
-  const entry = voucherXml.match(/<TALLYMESSAGE>[\s\S]*?<\/TALLYMESSAGE>/u)?.[0];
+  const vouchers = fixtureVouchers('20260405');
+  const entry = vouchers[0];
   assert.ok(entry);
   let second = entry;
   const server = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
-    response.end(body.includes('<ID>DayBook</ID>')
-      ? voucherXml.replace('</ENVELOPE>', `${second}</ENVELOPE>`)
-      : fixture(body.includes('<ID>Tally SaaS Company</ID>') ? 'companies.xml' : 'ledgers.xml'));
+    const day = body.includes('<ID>Tally Workspace Vouchers</ID>') ? requestedDay(body) : undefined;
+    response.end(body.includes('<ID>Tally Workspace Period</ID>') ? periodResponse(body)
+      : day ? voucherCollection(day === '20260405' ? [...vouchers, second] : [])
+        : fixture(body.includes('<ID>Tally SaaS Company</ID>') ? 'companies.xml' : 'ledgers.xml'));
   });
   t.after(() => server.close());
   const client = await start(server);

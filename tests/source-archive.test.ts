@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { TallyClient } from '../packages/tally-engine/src/index.ts';
 import { archiveSource } from '../packages/tally-engine/src/archive.ts';
 import { archiveBatches, archiveRecords, compareArchiveBatches } from '../packages/tally-engine/src/archive-reader.ts';
-import { fixture } from './mock-tally.ts';
+import { fixture, periodResponse, requestedDay, requestedPeriod, voucherCollection } from './mock-tally.ts';
 
 const range = { from: '2026-04-01', to: '2026-04-02' };
 const day = { from: '2026-04-01', to: '2026-04-01' };
@@ -28,13 +28,17 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
     for await (const chunk of request) chunks.push(chunk);
     const body = Buffer.concat(chunks).toString();
     if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
+    if (body.includes('<ID>Tally Workspace Period</ID>')) return response.end(periodResponse(body));
     assert.match(body, /<TYPE>Voucher<\/TYPE><FETCH>Date,VoucherTypeName/u);
     assert.match(body, /AllLedgerEntries\.BillAllocations\.\*/u);
     assert.match(body, /AllLedgerEntries\.BankAllocations\.\*/u);
-    // Stock lines are requested only on demand: they made one day 3 MiB and hung Tally.
+    assert.match(body, /IsCancelled,IsOptional/u);
+    // Stock lines are requested only on demand: they roughly double the size of a day.
     assert.equal(/AllInventoryEntries/u.test(body), wantInventory);
-    assert.doesNotMatch(body, /<FILTER>|<SYSTEM /u);
-    assert.match(body, /20260401/u);
+    // The day is enforced inside Tally, and the period sent is the day itself when Tally accepts it.
+    assert.match(body, /<FILTER>WorkspaceVoucherDay<\/FILTER>/u);
+    assert.match(body, / = 20260401<\/SYSTEM>/u);
+    assert.deepEqual(requestedPeriod(body), { from: '20260401', to: '20260401' });
     return response.end(resultXml);
   }).listen(0, '127.0.0.1');
   context.after(() => server.close());
@@ -52,6 +56,53 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
   wantInventory = false;
   resultXml = sourceXml('<VOUCHER><DATE>20260501</DATE></VOUCHER>');
   await assert.rejects(client.sourceSnapshot('Synthetic & Co', 'vouchers', day), /outside the requested period/u);
+});
+
+test('narrows a day that Educational mode ignores, and never sends a period Tally would ignore', async (context) => {
+  // TallyPrime in Educational mode applies only the 1st, 2nd and 31st of a month. Any other date is dropped and the
+  // request covers every voucher in the company: on a real company 10 Sep returned all 6,888 vouchers of the year.
+  let accepts = (date: string) => /(?:01|02|31)$/u.test(date);
+  const voucherRequests: string[] = [];
+  const server = createServer(async (request, response) => {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString();
+    if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
+    if (body.includes('<ID>Tally Workspace Period</ID>')) return response.end(periodResponse(body, accepts));
+    voucherRequests.push(body);
+    return response.end(voucherCollection([`<VOUCHER><DATE>${requestedDay(body)}</DATE><GUID>g</GUID></VOUCHER>`]));
+  }).listen(0, '127.0.0.1');
+  context.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const client = new TallyClient('127.0.0.1', address.port);
+
+  const september = await client.sourceSnapshot('Synthetic & Co', 'vouchers', { from: '2026-09-10', to: '2026-09-10' });
+  assert.equal(september.records.length, 1);
+  assert.deepEqual(september.period, { from: '2026-09-10', to: '2026-09-10' });
+  // September has 30 days, so the accepted period closes on 1 October.
+  assert.deepEqual(requestedPeriod(voucherRequests.at(-1)!), { from: '20260902', to: '20261001' });
+  assert.equal(requestedDay(voucherRequests.at(-1)!), '20260910');
+  await client.sourceSnapshot('Synthetic & Co', 'vouchers', { from: '2026-08-14', to: '2026-08-14' });
+  assert.deepEqual(requestedPeriod(voucherRequests.at(-1)!), { from: '20260802', to: '20260831' });
+  await client.sourceSnapshot('Synthetic & Co', 'vouchers', { from: '2026-02-15', to: '2026-02-15' });
+  assert.deepEqual(requestedPeriod(voucherRequests.at(-1)!), { from: '20260202', to: '20260301' });
+  await client.sourceSnapshot('Synthetic & Co', 'vouchers', { from: '2026-08-31', to: '2026-08-31' });
+  assert.deepEqual(requestedPeriod(voucherRequests.at(-1)!), { from: '20260831', to: '20260831' });
+  // A range is read one day at a time, each within a period Tally accepts.
+  const sent = voucherRequests.length;
+  assert.equal((await client.voucherRecords('Synthetic & Co', { from: '2026-09-09', to: '2026-09-11' })).length, 3);
+  assert.equal(voucherRequests.length, sent + 3);
+
+  accepts = () => false;
+  const refused = new TallyClient('127.0.0.1', address.port);
+  await assert.rejects(refused.sourceSnapshot('Synthetic & Co', 'vouchers', { from: '2026-09-10', to: '2026-09-10' }),
+    /did not accept 2026-09-10/u);
+  assert.equal(voucherRequests.length, sent + 3);
+  await assert.rejects(refused.dataset('Synthetic & Co', 'trial-balance', { from: '2026-04-01', to: '2026-09-10' }),
+    /did not accept 2026-04-01 to 2026-09-10/u);
+  assert.equal(voucherRequests.length, sent + 3, 'a refused period must not reach Tally as a report or voucher request');
 });
 
 test('SQLite resumes committed batches after failure and records refreshed revisions', async (context) => {
