@@ -34,10 +34,10 @@ function ledgerFields(record: Record<string, unknown>) {
   return new Map([...columns].map(([name, values]) => [name, values.join('\n')]));
 }
 
-export default function CustomerLedgers({ companies, jobs, getUrl, sync, busy }: {
+export default function CustomerLedgers({ companies, jobs, load, sync, busy }: {
   companies: { id: string; name: string }[];
   jobs: { id: string; company_id: string; status: string; dataset?: string }[];
-  getUrl: (id: string) => Promise<string>;
+  load: (id: string, signal?: AbortSignal) => Promise<unknown>;
   sync: (event: FormEvent<HTMLFormElement>) => void;
   busy: boolean;
 }) {
@@ -57,10 +57,8 @@ export default function CustomerLedgers({ companies, jobs, getUrl, sync, busy }:
     enabled: !!completed,
     gcTime: 0,
     queryFn: async ({ signal }) => {
-      const response = await fetch(await getUrl(completed!.id), { signal });
-      if (!response.ok) throw new Error('This export is unavailable. Sync customer ledgers again.');
-      const payload = await response.json();
-      if (!['ledgers', 'customer-ledgers'].includes(payload?.dataset) || !Array.isArray(payload.data)) throw new Error('Invalid ledger export.');
+      const payload = await load(completed!.id, signal) as { dataset?: unknown; data?: unknown } | null;
+      if (!['ledgers', 'customer-ledgers'].includes(String(payload?.dataset)) || !Array.isArray(payload?.data)) throw new Error('Invalid ledger export.');
       const records: Record<string, unknown>[] = payload.data;
       return records.flatMap((row: Record<string, unknown>) => {
         if (!row || typeof row !== 'object') return [];

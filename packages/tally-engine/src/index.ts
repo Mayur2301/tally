@@ -51,20 +51,65 @@ const dayMs = 86_400_000;
 // five-minute lease (a busy day took about 1.5 seconds including the period check).
 const maxVoucherDays = 92;
 
+// A multi-day voucher snapshot is uploaded one day per part, so it stays well inside the cloud part limit.
+const maxSnapshotDays = 31;
+
+/** A request refused before Tally is asked, or one Tally cannot answer as asked. Retrying it fails the same way. */
+export class RefusedRequest extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RefusedRequest';
+  }
+}
+
 // TallyPrime in Educational mode accepts only the 1st, 2nd and 31st of a month as a report date. For any other date it
 // silently ignores the period, so a request for 10 September returned all 6,888 vouchers of the year and Tally stopped
-// responding. This is the nearest period around the day whose ends Tally accepts; a filter then narrows it to the day.
-function educationalPeriod(day: string): DateRange {
-  const date = new Date(`${day}T00:00:00Z`);
-  const year = date.getUTCFullYear();
-  const month = date.getUTCMonth();
-  if ([1, 2, 31].includes(date.getUTCDate())) return { from: day, to: day };
-  const iso = (time: number) => new Date(time).toISOString().slice(0, 10);
-  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+// responding. This is the nearest period around the range whose ends Tally accepts: it starts on or before `from` and
+// ends on or after `to`. For a single day, a filter then narrows it to that day.
+const educationalDays = [1, 2, 31];
+const isoDay = (time: number) => new Date(time).toISOString().slice(0, 10);
+function educationalBounds(period: DateRange): DateRange {
+  const start = new Date(`${period.from}T00:00:00Z`);
+  const end = new Date(`${period.to}T00:00:00Z`);
+  const year = end.getUTCFullYear();
+  const month = end.getUTCMonth();
+  const monthEnd = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
   return {
-    from: iso(Date.UTC(year, month, 2)),
-    to: lastDay === 31 ? iso(Date.UTC(year, month, 31)) : iso(Date.UTC(year, month + 1, 1)),
+    from: educationalDays.includes(start.getUTCDate()) ? period.from
+      : isoDay(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 2)),
+    to: educationalDays.includes(end.getUTCDate()) ? period.to
+      : isoDay(monthEnd === 31 ? Date.UTC(year, month, 31) : Date.UTC(year, month + 1, 1)),
   };
+}
+
+// Tally's export repeats every empty field and the indentation between tags: a day of sales vouchers was 1,162 KiB, of
+// which 234 KiB held values. Dataset rows drop whitespace-only text and tags left without a value, which the workspace
+// tables skip anyway. Source snapshots keep the parsed records exactly, beside the raw XML.
+function compact(input: unknown): unknown {
+  if (typeof input === 'string') return input.trim() ? input : undefined;
+  if (Array.isArray(input)) {
+    const items = input.map(compact).filter((item) => item !== undefined);
+    return items.length ? items : undefined;
+  }
+  const node = object(input);
+  if (!node) return input;
+  const kept: [string, unknown][] = [];
+  let populated = false;
+  for (const [key, child] of Object.entries(node)) {
+    if (key.startsWith('@_')) {
+      kept.push([key, child]);
+      continue;
+    }
+    const value = compact(child);
+    if (value === undefined) continue;
+    kept.push([key, value]);
+    populated = true;
+  }
+  return populated ? Object.fromEntries(kept) : undefined;
+}
+
+export function compactRecord(record: Xml): Xml {
+  return object(compact(record)) ?? {};
 }
 
 function envelope(type: 'Data' | 'Collection', id: string, variables: string, tdl = '') {
@@ -219,6 +264,17 @@ const nativeReportForDataset = {
   'trial-balance': 'Trial Balance', 'profit-loss': 'Profit and Loss',
   'balance-sheet': 'Balance Sheet', receivables: 'Bills Receivable', payables: 'Bills Payable',
 } as const;
+// Registers and order reports list the vouchers of one base voucher type and its subtypes, so when Tally refuses the
+// report dates they are answered from vouchers read day by day. Reports that compute balances have no such equivalent.
+const registerVoucherTypes: Partial<Record<keyof typeof nativeReportForDataset, string>> = {
+  'sales-register': 'Sales', 'purchase-register': 'Purchase', 'receipt-register': 'Receipt',
+  'payment-register': 'Payment', 'contra-register': 'Contra', 'journal-register': 'Journal',
+  'credit-note-register': 'Credit Note', 'debit-note-register': 'Debit Note',
+  'stock-journal-register': 'Stock Journal', 'physical-stock-register': 'Physical Stock',
+  'delivery-note-register': 'Delivery Note', 'receipt-note-register': 'Receipt Note',
+  'sales-orders-report': 'Sales Order', 'purchase-orders-report': 'Purchase Order',
+};
+const registersWithoutStock = new Set(['receipt-register', 'payment-register', 'contra-register', 'journal-register']);
 const voucherDetailSections = {
   'bank-allocation-report': 'Bank allocations',
   'voucher-tax-detail': 'Tax details',
@@ -247,6 +303,14 @@ function matchVoucherProjection(row: Xml, dataset: Dataset, ledger?: string) {
 const reportParser = new XMLParser({
   preserveOrder: true, ignoreAttributes: false, parseTagValue: false, trimValues: false, maxNestedTags: 64,
 });
+
+function snapshotOf(company: string, collection: SourceCollection, period: DateRange | undefined, records: Xml[], xml: string) {
+  return {
+    company, collection, period, sourceType: sourceCollections[collection], records, xml,
+    sha256: createHash('sha256').update(xml, 'utf8').digest('hex'),
+    extractedAt: new Date().toISOString(), mappingVersion: 1, accountingStatus: 'unreconciled' as const,
+  };
+}
 
 function dateVariables(period: DateRange) {
   return `<SVFROMDATE TYPE="Date">${period.from.replaceAll('-', '')}</SVFROMDATE>` +
@@ -334,9 +398,9 @@ export class TallyClient {
   private async vouchersForDay(selection: string, day: string, inventory: boolean) {
     let period: DateRange = { from: day, to: day };
     if (!(await this.acceptsPeriod(selection, period))) {
-      period = educationalPeriod(day);
+      period = educationalBounds(period);
       if (!(await this.acceptsPeriod(selection, period))) {
-        throw new Error(`Tally did not accept ${day} as a report date, so no vouchers were requested. ` +
+        throw new RefusedRequest(`Tally did not accept ${day} as a report date, so no vouchers were requested. ` +
           'Requesting them anyway would make Tally return every voucher in the company.');
       }
     }
@@ -364,14 +428,16 @@ export class TallyClient {
     return { xml, records };
   }
 
-  private async vouchersForPeriod(selection: string, period: DateRange, inventory: boolean): Promise<Xml[]> {
+  /** `compactRows` trims each day's records as they arrive, so a long range stays small in memory as well as on upload. */
+  private async vouchersForPeriod(selection: string, period: DateRange, inventory: boolean, compactRows = false): Promise<Xml[]> {
     const last = Date.parse(period.to);
     if (!(last - Date.parse(period.from) < maxVoucherDays * dayMs)) {
-      throw new Error(`Choose a period of at most ${maxVoucherDays} days. Vouchers are read from Tally one day at a time.`);
+      throw new RefusedRequest(`Choose a period of at most ${maxVoucherDays} days. Vouchers are read from Tally one day at a time.`);
     }
     const records: Xml[] = [];
     for (let time = Date.parse(period.from); time <= last; time += dayMs) {
-      records.push(...(await this.vouchersForDay(selection, new Date(time).toISOString().slice(0, 10), inventory)).records);
+      const day = await this.vouchersForDay(selection, isoDay(time), inventory);
+      records.push(...(compactRows ? day.records.map(compactRecord) : day.records));
     }
     return records;
   }
@@ -382,23 +448,19 @@ export class TallyClient {
   }
 
   async sourceSnapshot(company: string, collection: SourceCollection, dates?: DateRange, inventory = false) {
-    if (!Object.hasOwn(sourceCollections, collection)) throw new Error('Unsupported source collection');
+    if (!Object.hasOwn(sourceCollections, collection)) throw new RefusedRequest('Unsupported source collection');
     const type = sourceCollections[collection];
     const period = collection === 'vouchers' ? periodSchema.parse(dates) : undefined;
-    if (!period && dates) throw new Error('Only voucher snapshots accept a date range');
+    if (!period && dates) throw new RefusedRequest('Only voucher snapshots accept a date range');
     // A single snapshot covers one day: a month was about 90 MiB of XML on a mid-sized company. Multi-day requests are
-    // refused before Tally is contacted. Use voucherRecords for a range.
+    // refused before Tally is contacted. Use voucherSnapshots for a range.
     if (period && period.from !== period.to) {
-      throw new Error('Capture vouchers one day at a time. Larger ranges make Tally stop responding.');
+      throw new RefusedRequest('Capture vouchers one day at a time. Larger ranges make Tally stop responding.');
     }
     const selection = await this.companySelection(company);
     if (period) {
       const { xml, records } = await this.vouchersForDay(selection, period.from, inventory);
-      return {
-        company, collection, period, sourceType: type, records, xml,
-        sha256: createHash('sha256').update(xml, 'utf8').digest('hex'),
-        extractedAt: new Date().toISOString(), mappingVersion: 1, accountingStatus: 'unreconciled' as const,
-      };
+      return snapshotOf(company, collection, period, records, xml);
     }
     const id = 'Tally Workspace Source';
     const companyFilter = '<FILTER>WorkspaceSourceCompany</FILTER>';
@@ -427,11 +489,25 @@ export class TallyClient {
       (records.length !== 1 || value(records[0]?.NAME ?? records[0]?.['@_NAME']) !== company)) {
       throw new Error('Tally did not verify the requested company identity');
     }
-    return {
-      company, collection, period: undefined, sourceType: type, records, xml,
-      sha256: createHash('sha256').update(xml, 'utf8').digest('hex'),
-      extractedAt: new Date().toISOString(), mappingVersion: 1, accountingStatus: 'unreconciled' as const,
-    };
+    return snapshotOf(company, collection, undefined, records, xml);
+  }
+
+  /**
+   * Voucher snapshots for each day of a range of up to 31 days, read with one Tally request per day. Each is the snapshot
+   * sourceSnapshot returns for that day, so it can be uploaded and verified on its own as soon as it is read.
+   */
+  async *voucherSnapshots(company: string, dates: DateRange, inventory = false) {
+    const period = periodSchema.parse(dates);
+    const last = Date.parse(period.to);
+    if (!(last - Date.parse(period.from) < maxSnapshotDays * dayMs)) {
+      throw new RefusedRequest(`Choose at most ${maxSnapshotDays} days of vouchers for one snapshot.`);
+    }
+    const selection = await this.companySelection(company);
+    for (let time = Date.parse(period.from); time <= last; time += dayMs) {
+      const day = isoDay(time);
+      const { xml, records } = await this.vouchersForDay(selection, day, inventory);
+      yield snapshotOf(company, 'vouchers', { from: day, to: day }, records, xml);
+    }
   }
 
   async dataset(name: string, dataset: Dataset, dates?: DateRange, voucherType?: string, ledger?: string) {
@@ -472,14 +548,19 @@ export class TallyClient {
     }
     const variables = selection + dateVariables(period);
     if (Object.hasOwn(nativeReportForDataset, dataset)) {
-      // A native report cannot be narrowed by a filter, so a period Tally would ignore is refused rather than reported
-      // silently for a different period.
+      const report = dataset as keyof typeof nativeReportForDataset;
+      // A native report cannot be narrowed by a filter. When Tally would ignore the dates, a register is answered from
+      // vouchers read day by day, and any other report is refused rather than reported silently for a different period.
       if (!(await this.acceptsPeriod(selection, period))) {
-        throw new Error(`Tally did not accept ${period.from} to ${period.to} as report dates, so the report was not requested. ` +
-          'TallyPrime in Educational mode accepts only the 1st, 2nd and 31st of a month.');
+        const kind = registerVoucherTypes[report];
+        if (kind) return this.voucherRegister(name, selection, report, period, kind, 'register-vouchers');
+        const nearest = educationalBounds(period);
+        const alternative = (nearest.from !== period.from || nearest.to !== period.to) &&
+          await this.acceptsPeriod(selection, nearest) ? ` Request ${nearest.from} to ${nearest.to} instead.` : '';
+        throw new RefusedRequest(`Tally did not accept ${period.from} to ${period.to} as report dates, so the report was ` +
+          `not requested. TallyPrime in Educational mode accepts only the 1st, 2nd and 31st of a month.${alternative}`);
       }
-      const report = nativeReportForDataset[dataset as keyof typeof nativeReportForDataset];
-      const xml = await this.send(envelope('Data', report, variables));
+      const xml = await this.send(envelope('Data', nativeReportForDataset[report], variables));
       const emptyEnvelope = /^\s*<ENVELOPE>\s*<\/ENVELOPE>\s*$/iu.test(xml);
       if (emptyEnvelope && dataset === 'stock-summary') {
         const id = 'Tally Workspace Closing Stock';
@@ -490,12 +571,7 @@ export class TallyClient {
         return { company: name, dataset, period, data, layout: 'stock-item-balances', accounting_status: 'unreconciled' };
       }
       if (emptyEnvelope && (dataset === 'sales-orders-report' || dataset === 'purchase-orders-report')) {
-        const kind = dataset === 'sales-orders-report' ? 'Sales Order' : 'Purchase Order';
-        const source = { records: await this.vouchersForPeriod(selection, period, true) };
-        const { records: types } = await this.sourceSnapshot(name, 'voucher-types');
-        const supported = orderVoucherTypes(kind, types);
-        const data = source.records.filter((row) => supported.has(voucherSummary(row).type.toLowerCase()));
-        return { company: name, dataset, period, data, layout: 'order-vouchers', accounting_status: 'unreconciled' };
+        return this.voucherRegister(name, selection, report, period, registerVoucherTypes[report]!, 'order-vouchers');
       }
       const hasRows = !emptyEnvelope && (() => {
         const { envelope: source, body } = decodeResponse(xml);
@@ -506,12 +582,12 @@ export class TallyClient {
       return { company: name, dataset, period, data, layout: 'native-xml-tree', accounting_status: 'unreconciled' };
     }
     if (dataset !== 'vouchers' && !Object.hasOwn(voucherTypeForDataset, dataset) &&
-        !projectionDatasets.some((item) => item === dataset)) throw new Error('Unsupported dataset');
+        !projectionDatasets.some((item) => item === dataset)) throw new RefusedRequest('Unsupported dataset');
     const selectedLedger = dataset === 'bank-transactions' || dataset === 'gst-transactions' ? companyName.parse(ledger) : undefined;
     const type = voucherType ? companyName.parse(voucherType) : voucherTypeForDataset[dataset as keyof typeof voucherTypeForDataset];
     // Read day by day rather than through the native Day Book, which exports every field (about 126 KB per voucher) for
     // the whole period in one response and ignores the dates in Educational mode.
-    const rows = await this.vouchersForPeriod(selection, period, inventoryDatasets.has(dataset));
+    const rows = await this.vouchersForPeriod(selection, period, inventoryDatasets.has(dataset), true);
     const seen = new Map<string, Xml>();
     for (const row of rows) {
       const date = isoDate(row.DATE);
@@ -524,6 +600,15 @@ export class TallyClient {
       seen.set(guid, row);
     }
     return { company: name, dataset, period, data: [...seen.values()], accounting_status: 'unreconciled' };
+  }
+
+  /** The vouchers of `kind` and its subtypes dated within the period, read day by day. */
+  private async voucherRegister(name: string, selection: string, dataset: Dataset, period: DateRange, kind: string, layout: string) {
+    const records = await this.vouchersForPeriod(selection, period, !registersWithoutStock.has(dataset), true);
+    const { records: types } = await this.sourceSnapshot(name, 'voucher-types');
+    const supported = orderVoucherTypes(kind, types);
+    const data = records.filter((row) => supported.has(voucherSummary(row).type.toLowerCase()));
+    return { company: name, dataset, period, data, layout, accounting_status: 'unreconciled' };
   }
 
   async extract(name: string, dates: DateRange, receiptType = 'Receipt'): Promise<CompanyExtract> {

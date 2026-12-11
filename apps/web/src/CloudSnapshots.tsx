@@ -35,11 +35,14 @@ function snapshotFields(record: unknown) {
   return fields;
 }
 
-export default function CloudSnapshots({ companies, jobs, submit, getUrl, busy }: {
+type SnapshotDay = { period: { from: string; to: string }; sha256: string; records: number };
+
+export default function CloudSnapshots({ companies, jobs, submit, load, maxDays, busy }: {
   companies: { id: string; name: string }[];
   jobs: SnapshotJob[];
   submit: (event: FormEvent<HTMLFormElement>) => void;
-  getUrl: (id: string) => Promise<string>;
+  load: (id: string, signal?: AbortSignal) => Promise<unknown>;
+  maxDays: number;
   busy: boolean;
 }) {
   const [collection, setCollection] = useState<SourceCollection>('ledgers');
@@ -54,11 +57,12 @@ export default function CloudSnapshots({ companies, jobs, submit, getUrl, busy }
   const [exportError, setExportError] = useState('');
   const queryClient = useQueryClient();
   async function loadSnapshot(id: string, signal?: AbortSignal) {
-    const response = await fetch(await getUrl(id), { signal });
-    if (!response.ok) throw new Error('Snapshot is unavailable or has expired.');
-    const payload = await response.json() as { records?: unknown[]; sha256?: string };
-    if (!Array.isArray(payload.records)) throw new Error('Invalid source snapshot');
-    return { records: payload.records, hash: payload.sha256 };
+    const payload = await load(id, signal).catch((error: unknown) => {
+      throw new Error(error instanceof Error && error.message ? error.message : 'Snapshot is unavailable or has expired.');
+    }) as { records?: unknown[]; sha256?: string; days?: SnapshotDay[] } | null;
+    if (!payload || !Array.isArray(payload.records)) throw new Error('Invalid source snapshot');
+    // A range of days is read one day at a time, so it carries one hash per day instead of a single hash.
+    return { records: payload.records, hash: payload.sha256, days: Array.isArray(payload.days) ? payload.days : [] };
   }
   const result = useQuery({
     queryKey: ['cloud-source-snapshot', opened],
@@ -148,6 +152,7 @@ export default function CloudSnapshots({ companies, jobs, submit, getUrl, busy }
       {collection === 'vouchers' && <>
         <label>From<input type="date" name="from" required /></label>
         <label>To<input type="date" name="to" required /></label>
+        <p>Up to {maxDays} days. The connector reads one day at a time, so Tally stays responsive and each day is checked on its own.</p>
       </>}
       <button className="primary" disabled={busy || !companies.length}>Capture snapshot</button>
     </form>
@@ -234,6 +239,12 @@ export default function CloudSnapshots({ companies, jobs, submit, getUrl, busy }
       <details><summary>Snapshot metadata</summary>
         <p>Accounting reconciliation has not been performed.</p>
         {result.data.hash && <p className="ledger-detail-cell">SHA-256 {result.data.hash}</p>}
+        {result.data.days.length > 0 && <div className="table-scroll"><table>
+          <thead><tr><th scope="col">Day</th><th scope="col">Vouchers</th><th scope="col">SHA-256 of the Tally response</th></tr></thead>
+          <tbody>{result.data.days.map((day) => <tr key={day.period.from}>
+            <th scope="row">{day.period.from}</th><td>{day.records}</td><td className="ledger-detail-cell">{day.sha256}</td>
+          </tr>)}</tbody>
+        </table></div>}
       </details>
     </>}
   </>;

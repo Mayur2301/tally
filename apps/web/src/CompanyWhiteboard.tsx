@@ -33,10 +33,10 @@ function Lane({ title, icon, children }: { title: string; icon: ReactNode; child
   </section>;
 }
 
-export default function CompanyWhiteboard({ scope, companies, list, getUrl, capture, busy }: {
+export default function CompanyWhiteboard({ scope, companies, list, load, capture, busy }: {
   scope: string; companies: Company[];
   list: (company: string, offset: number) => Promise<Snapshot[]>;
-  getUrl: (id: string) => Promise<string>;
+  load: (id: string, signal?: AbortSignal) => Promise<unknown>;
   capture: (event: FormEvent<HTMLFormElement>) => void;
   busy: boolean;
 }) {
@@ -65,9 +65,7 @@ export default function CompanyWhiteboard({ scope, companies, list, getUrl, capt
     gcTime: 0,
     refetchOnWindowFocus: false,
     queryFn: async ({ signal }) => {
-      const response = await fetch(await getUrl(current!.id), { signal });
-      if (!response.ok) throw new Error('The retained snapshot is unavailable or expired.');
-      const payload = await response.json() as { collection?: unknown; records?: unknown };
+      const payload = await load(current!.id, signal) as { collection?: unknown; records?: unknown };
       if (payload.collection !== collection || !Array.isArray(payload.records)) throw new Error('Invalid snapshot response.');
       return (payload.records as unknown[]).map((record, index) => {
         const source = object(record);

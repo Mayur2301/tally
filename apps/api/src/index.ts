@@ -5,6 +5,7 @@ import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { additionalNativeReports, datasets, sourceCollections, voucherDetailReports, type SourceCollection } from '../../../packages/types/src/index.ts';
+import { maxParts, partFileName, partsFormat, uploadLimitBytes } from '../../../packages/types/src/parts.ts';
 import { openapi } from './openapi.ts';
 import { companyName, periodSchema, reportSchema } from '../../../packages/validation/src/index.ts';
 
@@ -24,8 +25,29 @@ const scopes = z.array(z.enum(['companies:read', 'exports:write', 'exports:read'
 const formats = { xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', csv: 'text/csv', json: 'application/json' } as const;
 const formatSchema = z.enum(['xlsx','csv','json']);
 const sourceCollection = z.custom<SourceCollection>((value) => typeof value === 'string' && Object.hasOwn(sourceCollections, value));
+// A voucher snapshot of several days is uploaded one day per part.
+const maxSnapshotDays = 31;
+const dayMs = 86_400_000;
 const sourceSnapshotInput = z.object({ collection: sourceCollection, period: periodSchema.optional() }).refine(
-  ({ collection, period }) => (collection === 'vouchers') === Boolean(period), 'Voucher snapshots require a date range');
+  ({ collection, period }) => (collection === 'vouchers') === Boolean(period), 'Voucher snapshots require a date range').refine(
+  ({ period }) => !period || Date.parse(period.to) - Date.parse(period.from) < maxSnapshotDays * dayMs,
+  `Choose at most ${maxSnapshotDays} days of vouchers for one snapshot`);
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/u);
+const sourceSnapshot = z.object({ collection: sourceCollection, period: periodSchema.optional(), company: companyName,
+  sourceType: z.string(), xml: z.string().min(1), sha256,
+  extractedAt: z.iso.datetime(), mappingVersion: z.literal(1), accountingStatus: z.literal('unreconciled'),
+  records: z.array(z.unknown()).refine((rows) => rows.every((row) => row !== null && typeof row === 'object' && !Array.isArray(row))),
+}).strict();
+// The index uploaded as the result of a job whose rows went up in parts. See packages/types/src/parts.ts.
+const partsIndex = { format: z.literal(partsFormat), version: z.literal(1), parts: z.number().int().min(1).max(maxParts),
+  bytes: z.array(z.number().int().min(1).max(uploadLimitBytes)).min(1).max(maxParts) };
+const datasetIndex = z.looseObject({ ...partsIndex, key: z.literal('data'), dataset: z.string().optional() });
+const snapshotIndex = z.object({ ...partsIndex, key: z.literal('records'), company: companyName, collection: z.literal('vouchers'),
+  period: periodSchema, sourceType: z.literal(sourceCollections.vouchers), extractedAt: z.iso.datetime(),
+  mappingVersion: z.literal(1), accountingStatus: z.literal('unreconciled'),
+  days: z.array(z.object({ period: periodSchema, sha256, records: z.number().int().min(0) }).strict()).min(1).max(maxParts),
+}).strict();
+const partPath = /^(.+\/[0-9a-f-]{36})\.part-\d{4}\.json$/u;
 const pagination = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(100),
   offset: z.coerce.number().int().min(0).max(100_000).default(0),
@@ -269,10 +291,106 @@ api.post('/connector/jobs/:id/progress', async (c) => {
   return c.body(null, 204);
 });
 api.post('/connector/jobs/:id/fail', async (c) => {
-  const { lease_id } = z.object({ lease_id: identifier }).strict().parse(await c.req.json());
-  if (!checked(await c.var.db.rpc('update_tally_job', {
-    p_device: c.var.actor.id, p_job: identifier.parse(c.req.param('id')), p_lease: lease_id, p_status: 'failed',
+  const { db, actor } = c.var;
+  const { lease_id, retry } = z.object({ lease_id: identifier, retry: z.boolean().optional() }).strict().parse(await c.req.json());
+  const id = identifier.parse(c.req.param('id'));
+  if (!checked(await db.rpc('update_tally_job', {
+    p_device: actor.id, p_job: id, p_lease: lease_id, p_status: 'failed',
   }))) fail(409, 'Job lease unavailable');
+  // The connector reports a failure that would repeat, such as dates Tally refuses, so the job is not offered again.
+  if (retry === false) {
+    checked(await db.from('extraction_jobs').update({ status: 'failed' })
+      .eq('id', id).eq('device_id', actor.id).eq('status', 'pending').is('lease_id', null));
+  }
+  return c.body(null, 204);
+});
+type JobParameters = { dataset?: string; collection?: unknown; period?: unknown; format?: string };
+
+function parseJson(data: ArrayBuffer): unknown {
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
+}
+
+async function assignedCompany(db: Db, actor: Actor, id: string) {
+  const assignment = checked(await db.from('extraction_jobs').select('tally_companies!inner(name)')
+    .eq('id', id).eq('device_id', actor.id).returns<{ tally_companies: { name: string } }[]>().maybeSingle());
+  return assignment?.tally_companies.name;
+}
+
+/** Checks a snapshot against its job: the whole result, or, as a part, one day of the job's voucher range. */
+async function verifySnapshot(db: Db, actor: Actor, id: string, parameters: JobParameters, payload: unknown, part: boolean) {
+  const params = sourceSnapshotInput.parse({ collection: parameters.collection, period: parameters.period });
+  const source = sourceSnapshot.parse(payload);
+  const period = part
+    ? !!params.period && !!source.period && source.period.from === source.period.to &&
+      source.period.from >= params.period.from && source.period.to <= params.period.to
+    : source.period?.from === params.period?.from && source.period?.to === params.period?.to;
+  if (source.company !== await assignedCompany(db, actor, id) || source.collection !== params.collection ||
+      source.sourceType !== sourceCollections[params.collection] || !period ||
+      await digest(source.xml) !== source.sha256) fail(400, 'Source snapshot does not match the job');
+}
+
+/** Checks the index of a parts upload against its job and returns the part sizes it declares. */
+async function verifyIndex(db: Db, actor: Actor, id: string, parameters: JobParameters, payload: unknown) {
+  if (parameters.dataset !== 'source-snapshot') {
+    const index = datasetIndex.parse(payload);
+    if (index.bytes.length !== index.parts || (index.dataset !== undefined && index.dataset !== parameters.dataset)) {
+      fail(400, 'Result index does not match the job');
+    }
+    return index.bytes;
+  }
+  const params = sourceSnapshotInput.parse({ collection: parameters.collection, period: parameters.period });
+  const index = snapshotIndex.parse(payload);
+  // Every day of the range is one part, in order, including days without vouchers.
+  const days: string[] = [];
+  if (params.period) {
+    for (let time = Date.parse(params.period.from); time <= Date.parse(params.period.to); time += dayMs) {
+      days.push(new Date(time).toISOString().slice(0, 10));
+    }
+  }
+  if (index.company !== await assignedCompany(db, actor, id) || params.collection !== 'vouchers' ||
+      index.period.from !== params.period?.from || index.period.to !== params.period?.to ||
+      index.parts !== days.length || index.bytes.length !== days.length || index.days.length !== days.length ||
+      index.days.some(({ period }, offset) => period.from !== days[offset] || period.to !== days[offset])) {
+    fail(400, 'Source snapshot does not match the job');
+  }
+  return index.bytes;
+}
+
+/** Confirms that this attempt uploaded exactly the declared parts, each with its declared size. */
+async function verifyParts(db: Db, folder: string, lease: string, bytes: number[]) {
+  const files = checked(await db.storage.from('tally-exports').list(folder, { limit: maxParts + 1, search: `${lease}.part-` })) ?? [];
+  const sizes = new Map(files.map((file) => [file.name, Number((file.metadata as { size?: unknown } | null)?.size)]));
+  if (sizes.size !== bytes.length || bytes.some((size, offset) => sizes.get(partFileName(lease, offset + 1)) !== size)) {
+    fail(400, 'Some parts of the result are missing or incomplete');
+  }
+}
+
+// A result too large for one upload arrives as numbered parts, then an index that completes the job. Dataset parts are
+// `{"data":[...]}`; a voucher snapshot part is one day's snapshot, checked like a single-day result.
+api.post('/connector/jobs/:id/parts/:part', async (c) => {
+  const { db, actor } = c.var;
+  const id = identifier.parse(c.req.param('id'));
+  const part = z.coerce.number().int().min(1).max(maxParts).parse(c.req.param('part'));
+  const lease = identifier.parse(c.req.header('X-Lease-Id'));
+  if (c.req.header('Content-Type') !== formats.json) fail(400, 'Incorrect part content type');
+  const job = checked(await db.from('extraction_jobs').select('parameters').eq('id', id).eq('device_id', actor.id).maybeSingle());
+  if (!job) fail(404, 'Job unavailable');
+  if (!job.parameters.dataset) fail(400, 'Only JSON results are uploaded in parts');
+  if (!checked(await db.rpc('update_tally_job', { p_device: actor.id, p_job: id, p_lease: lease, p_status: 'uploading' }))) {
+    fail(409, 'Job lease unavailable');
+  }
+  const data = await c.req.arrayBuffer();
+  if (job.parameters.dataset === 'source-snapshot') {
+    await verifySnapshot(db, actor, id, job.parameters, parseJson(data), true);
+  } else {
+    const bytes = new Uint8Array(data);
+    const start = new TextDecoder().decode(bytes.subarray(0, 9));
+    const end = new TextDecoder().decode(bytes.subarray(bytes.byteLength - 2));
+    if (bytes.byteLength < 11 || start !== '{"data":[' || end !== ']}') fail(400, 'Invalid result part');
+  }
+  const upload = await db.storage.from('tally-exports').upload(`${actor.organisation}/${id}/${partFileName(lease, part)}`, data,
+    { contentType: formats.json, upsert: true });
+  if (upload.error) fail(500, 'Upload failed');
   return c.body(null, 204);
 });
 api.post('/connector/jobs/:id/result', async (c) => {
@@ -284,7 +402,8 @@ api.post('/connector/jobs/:id/result', async (c) => {
   if (!job) fail(404, 'Job unavailable');
   const format = formatSchema.parse(job.parameters.dataset ? 'json' : job.parameters.format ?? 'xlsx');
   const contentType = formats[format];
-  const path = `${actor.organisation}/${id}/${lease}.${format}`;
+  const folder = `${actor.organisation}/${id}`;
+  const path = `${folder}/${lease}.${format}`;
   const bucket = db.storage.from('tally-exports');
   if (c.req.header('Content-Type') !== contentType) fail(400, 'Incorrect result content type');
   const existing = checked(await db.from('export_files').select('object_path').eq('job_id', id).maybeSingle());
@@ -294,19 +413,15 @@ api.post('/connector/jobs/:id/result', async (c) => {
   if (!data.byteLength || (format === 'xlsx' && (data.byteLength < 4 || new DataView(data).getUint32(0) !== 0x504b0304))) {
     fail(400, 'Invalid export file');
   }
-  if (job.parameters.dataset === 'source-snapshot') {
-    const params = sourceSnapshotInput.parse({ collection: job.parameters.collection, period: job.parameters.period });
-    const source = z.object({ collection: sourceCollection, period: periodSchema.optional(), company: companyName,
-      sourceType: z.string(), xml: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/u),
-      extractedAt: z.iso.datetime(), mappingVersion: z.literal(1), accountingStatus: z.literal('unreconciled'),
-      records: z.array(z.unknown()).refine((rows) => rows.every((row) => row !== null && typeof row === 'object' && !Array.isArray(row))),
-    }).strict().parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)));
-    const assignment = checked(await db.from('extraction_jobs').select('tally_companies!inner(name)')
-      .eq('id', id).eq('device_id', actor.id).returns<{ tally_companies: { name: string } }[]>().maybeSingle());
-    if (!assignment || source.company !== assignment.tally_companies.name ||
-        source.collection !== params.collection || source.sourceType !== sourceCollections[params.collection] ||
-        source.period?.from !== params.period?.from || source.period?.to !== params.period?.to ||
-        await digest(source.xml) !== source.sha256) fail(400, 'Source snapshot does not match the job');
+  const declaredParts = c.req.header('X-Tally-Parts');
+  if (declaredParts !== undefined) {
+    // An index is small; the rows are in the parts already uploaded for this attempt.
+    if (!job.parameters.dataset || data.byteLength > 256 * 1024) fail(400, 'Invalid result index');
+    const bytes = await verifyIndex(db, actor, id, job.parameters, parseJson(data));
+    if (bytes.length !== z.coerce.number().int().min(1).max(maxParts).parse(declaredParts)) fail(400, 'Invalid result index');
+    await verifyParts(db, folder, lease, bytes);
+  } else if (job.parameters.dataset === 'source-snapshot') {
+    await verifySnapshot(db, actor, id, job.parameters, parseJson(data), false);
   }
   const upload = await bucket.upload(path, data, { contentType, upsert: false });
   if (upload.error && (upload.error as { statusCode?: string }).statusCode !== '409') fail(500, 'Upload failed');
@@ -482,6 +597,26 @@ api.get('/exports/:id', async (c) => {
   const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
   const job = await getJob(db, actor, org, identifier.parse(c.req.param('id')));
   return c.json(await signedExport(db, job.id));
+});
+// When an export is a parts index (see packages/types/src/parts.ts), these links download its parts in order.
+api.get('/exports/:id/parts', async (c) => {
+  const { db, actor } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const job = await getJob(db, actor, org, identifier.parse(c.req.param('id')));
+  const file = checked(await db.from('export_files').select('object_path,expires_at').eq('job_id', job.id)
+    .gt('expires_at', new Date().toISOString()).maybeSingle());
+  if (!file) fail(404, 'Export unavailable or expired');
+  const lifetime = Math.min(120, Math.floor((Date.parse(file.expires_at) - Date.now()) / 1000));
+  if (lifetime < 1) fail(404, 'Export unavailable or expired');
+  const [, folder = '', lease = ''] = /^(.+)\/([0-9a-f-]{36})\.json$/u.exec(file.object_path) ?? [];
+  if (!folder || !lease) return c.json({ urls: [], expires_in: lifetime });
+  const bucket = db.storage.from('tally-exports');
+  const names = (checked(await bucket.list(folder, { limit: maxParts + 1, search: `${lease}.part-` })) ?? [])
+    .map((entry) => entry.name).filter((name) => name.startsWith(`${lease}.part-`)).sort();
+  if (!names.length) return c.json({ urls: [], expires_in: lifetime });
+  const links = checked(await bucket.createSignedUrls(names.map((name) => `${folder}/${name}`), lifetime)) ?? [];
+  if (links.length !== names.length || links.some((link) => link.error || !link.signedUrl)) fail(500, 'Export parts unavailable');
+  return c.json({ urls: links.map((link) => link.signedUrl), expires_in: lifetime });
 });
 
 api.post('/api-keys', async (c) => {
@@ -861,12 +996,27 @@ api.post('/admin/software-versions', async (c) => {
 });
 
 
+// Parts are not rows of export_files, so the orphan search returns them. Parts whose index is still retained stay; the
+// rest belong to abandoned attempts or expired results. While many retained parts are older than two hours, the search
+// returns them first, which only delays the removal of other abandoned uploads until those exports expire.
+async function withoutRetainedParts(db: Db, paths: string[], now: string) {
+  const indexes = new Map(paths.flatMap((path) => {
+    const match = partPath.exec(path);
+    return match ? [[path, match[1] + '.json'] as const] : [];
+  }));
+  if (!indexes.size) return paths;
+  const retained = new Set((checked(await db.from('export_files').select('object_path')
+    .in('object_path', [...new Set(indexes.values())]).gt('expires_at', now)) ?? []).map((file) => file.object_path));
+  return paths.filter((path) => !retained.has(indexes.get(path) ?? ''));
+}
+
 export async function cleanup(env: Env) {
   const db = database(env);
   const now = new Date().toISOString();
   checked(await db.rpc('run_tally_schedules'));
   const orphaned = checked(await db.rpc('find_orphan_tally_exports')) as { object_path: string }[];
-  if (orphaned.length) checked(await db.storage.from('tally-exports').remove(orphaned.map((file) => file.object_path)));
+  const removable = await withoutRetainedParts(db, orphaned.map((file) => file.object_path), now);
+  if (removable.length) checked(await db.storage.from('tally-exports').remove(removable));
   const files = checked(await db.from('export_files').select('job_id,object_path').lte('expires_at', now).limit(100));
   if (files?.length) {
     checked(await db.storage.from('tally-exports').remove(files.map((file) => file.object_path)));

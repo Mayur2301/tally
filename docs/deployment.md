@@ -21,6 +21,10 @@ Set `VITE_PRIVACY_URL` and `VITE_TERMS_URL` to the deployment operator's publish
 
 For a manual frontend deploy, build the web workspace and deploy `apps/web/dist` to the Pages project. The Worker build is declared in `apps/api/wrangler.toml`. Its health endpoint is `/health`. Its scheduled job removes expired exports and abandoned uploads in bounded batches. Review Cloudflare and Supabase project quotas before opening registration.
 
+A JSON result larger than 8 MiB is stored in the `tally-exports` bucket as numbered parts (`<org>/<job>/<lease>.part-0001.json`) beside the index that is recorded as the export file. No migration is involved. The scheduled job keeps the parts of an export while its index is retained, and removes the parts of expired and abandoned uploads with the other orphaned objects. Deploy the API Worker before the connector that sends parts (1.0.14 or later). An older API rejects the part routes, and an older connector keeps working against the new API.
+
+The pilot Worker is named `tally-workspace-api-pilot` and keeps its variables and secret outside the repository, so deploy it from `apps/api` with `npx wrangler deploy --name tally-workspace-api-pilot --keep-vars`. Without `--keep-vars`, Wrangler replaces the dashboard variables (`WEB_ORIGIN`, `SUPABASE_URL`, `PUBLIC_REGISTRATION`, `PILOT_ALLOWED_USER_IDS`) with none. Confirm afterwards with `npx wrangler versions view <version> --name tally-workspace-api-pilot`.
+
 ## Windows installer
 
 Run `npm run dist -w @tally/desktop -- --publish never` on Windows. The x64 NSIS installer is written to `apps/desktop/release`. Open the installed application from its desktop or Start Menu shortcut. Closing the window hides it to the tray. Use the tray menu to quit or sync. Windows Settings can uninstall it.

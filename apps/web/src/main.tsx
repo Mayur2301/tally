@@ -6,6 +6,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { additionalNativeReportIds, additionalNativeReports, voucherDetailReportIds, voucherDetailReports } from '../../../packages/types/src/index.ts';
+import { isPartsIndex, joinParts, type PartsIndex } from '../../../packages/types/src/parts.ts';
 import './styles.css';
 
 const url = import.meta.env.VITE_SUPABASE_URL;
@@ -72,7 +73,8 @@ const inventoryReports = [
 type Organisation = { role: string; organisations: { id: string; name: string } };
 type Company = { id: string; name: string; device_id: string };
 type Job = { id: string; company_id: string; status: string; created_at: string; attempts: number; output_format?: string; dataset?: string;
-  collection?: import('../../../packages/types/src/index.ts').SourceCollection };
+  collection?: import('../../../packages/types/src/index.ts').SourceCollection; period?: { from: string; to: string } | null };
+const maxSnapshotDays = 31;
 const tallySourceStatus = {
   reachable: 'Tally XML reachable', 'no-company': 'Tally reachable, no company open',
   unreachable: 'Tally unreachable', 'invalid-response': 'Tally XML response invalid',
@@ -305,6 +307,49 @@ function Dashboard({ session }: { session: Session }) {
       return response.json() as Promise<{ columns: string[]; rows: (string | null)[][]; total_rows: number }>;
     },
   });
+  // A JSON result too large for one upload is stored as an index and parts (packages/types/src/parts.ts). These join the
+  // parts back into one result, so every view reads it as if it had been a single file.
+  async function exportParts(id: string, index: PartsIndex, signal?: AbortSignal) {
+    const { urls } = await api<{ urls: string[] }>(session, '/exports/' + id + '/parts' + orgQuery, { signal });
+    if (urls.length !== index.parts) throw new Error('Some parts of this export are missing. Request it again.');
+    const parts = await Promise.all(urls.map(async (partUrl, offset) => {
+      const response = await fetch(partUrl, { signal, credentials: 'omit' });
+      const bytes = response.ok ? await response.arrayBuffer() : undefined;
+      if (!bytes || bytes.byteLength !== index.bytes[offset]) {
+        throw new Error(`Part ${offset + 1} of this export is unavailable or incomplete. Request it again.`);
+      }
+      return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    }));
+    return joinParts(index, parts);
+  }
+  async function exportJson(id: string, signal?: AbortSignal): Promise<unknown> {
+    const { url } = await api<{ url: string }>(session, '/exports/' + id + orgQuery, { signal });
+    const response = await fetch(url, { signal, credentials: 'omit' });
+    if (!response.ok) throw new Error('This export is unavailable or has expired. Request it again.');
+    const payload: unknown = await response.json();
+    return isPartsIndex(payload) ? exportParts(id, payload, signal) : payload;
+  }
+  async function downloadExport(job: Job) {
+    const { url } = await api<{ url: string }>(session, '/exports/' + job.id + orgQuery);
+    if (job.output_format !== 'json') {
+      window.location.assign(url);
+      return;
+    }
+    const response = await fetch(url, { credentials: 'omit' });
+    if (!response.ok) throw new Error('This export is unavailable or has expired. Request it again.');
+    let blob = await response.blob();
+    // Only an index is this small and divided, so a large single file downloads without being parsed.
+    if (blob.size <= 256 * 1024) {
+      const payload: unknown = JSON.parse(await blob.text());
+      if (isPartsIndex(payload)) blob = new Blob([JSON.stringify(await exportParts(job.id, payload))], { type: 'application/json' });
+    }
+    const href = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = `tally-export-${job.id}.json`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(href), 60_000);
+  }
   const searchMatch = (text: string) => text.toLowerCase().includes(search.trim().toLowerCase());
   const companyLabel = (id: string) => companies.data?.data.find((company) => company.id === id)?.name ?? id;
 
@@ -368,18 +413,15 @@ function Dashboard({ session }: { session: Session }) {
           setViewedReport(job);
           window.scrollTo(0, 0);
         }}>View report</button>}
-        <button className="text-button" disabled={busy} onClick={() => void run(async () => {
-        const { url } = await api<{ url: string }>(session, '/exports/' + job.id + orgQuery);
-        window.location.assign(url);
-      })}>{isReport(job) ? 'Download JSON' : 'Download'}</button></div> : ['pending','claimed','processing','uploading'].includes(job.status) ? <button className="text-button" disabled={busy}
+        <button className="text-button" disabled={busy} onClick={() => void run(() => downloadExport(job))}>
+          {isReport(job) ? 'Download JSON' : 'Download'}</button></div> : ['pending','claimed','processing','uploading'].includes(job.status) ? <button className="text-button" disabled={busy}
         onClick={() => void run(async () => { await api(session, '/jobs/' + job.id + '/cancel' + orgQuery, { method: 'POST' }); await jobs.refetch(); })}>Cancel</button> : null}</td>
       </tr>)}</tbody></table></div> : <p>No matching exports.</p>}
   </Panel>;
   const reportResult = viewedReport && <Panel title={`${jobLabel(viewedReport)} · ${companyLabel(viewedReport.company_id)}`}>
     <Suspense fallback={<p role="status">Opening report…</p>}>
       <ReportResult key={viewedReport.id} id={viewedReport.id} scope={`${session.user.id}:${orgId}`} label={jobLabel(viewedReport)}
-        company={companyLabel(viewedReport.company_id)}
-        getUrl={async () => (await api<{ url: string }>(session, '/exports/' + viewedReport.id + orgQuery)).url} />
+        company={companyLabel(viewedReport.company_id)} load={(signal) => exportJson(viewedReport.id, signal)} />
     </Suspense>
   </Panel>;
   return <div className={`workspace ${menu ? 'menu-open' : ''}`}>
@@ -481,7 +523,7 @@ function Dashboard({ session }: { session: Session }) {
         <CompanyWhiteboard key={orgId} scope={orgId!} companies={companies.data?.data ?? []} busy={busy}
           list={async (company, offset) => (await api<List<Job>>(session,
             '/jobs' + orgQuery + '&dataset=source-snapshot&company_id=' + encodeURIComponent(company) + '&limit=100&offset=' + offset)).data}
-          getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url}
+          load={exportJson}
           capture={onSubmit(async (data) => {
             await api(session, '/source-snapshots', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() },
               body: JSON.stringify({ organisation_id: orgId, company_id: data.get('company'), collection: data.get('collection'),
@@ -501,8 +543,12 @@ function Dashboard({ session }: { session: Session }) {
         <Panel title="Cloud source snapshots"><Suspense fallback={<p role="status">Loading snapshots...</p>}>
           <CloudSnapshots key={orgId} companies={companies.data?.data ?? []}
             jobs={jobs.data?.data.filter((job) => job.dataset === 'source-snapshot') ?? []} busy={busy}
-            getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url}
+            load={exportJson} maxDays={maxSnapshotDays}
             submit={onSubmit(async (data) => {
+              const days = (Date.parse(String(data.get('to'))) - Date.parse(String(data.get('from')))) / 86_400_000 + 1;
+              if (data.get('collection') === 'vouchers' && !(days >= 1 && days <= maxSnapshotDays)) {
+                throw new Error(`Choose a voucher range of 1 to ${maxSnapshotDays} days, ending on or after its first day.`);
+              }
               await api(session, '/source-snapshots', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() },
                 body: JSON.stringify({ organisation_id: orgId, company_id: data.get('company'), collection: data.get('collection'),
                   ...(data.get('collection') === 'vouchers' && { period: { from: data.get('from'), to: data.get('to') } }),
@@ -514,8 +560,7 @@ function Dashboard({ session }: { session: Session }) {
       </>}
       {selected && page === 'data' && <>
         <Panel title="Customer ledgers">
-          <CustomerLedgers key={orgId} companies={companies.data?.data ?? []} jobs={jobs.data?.data ?? []}
-            getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url}
+          <CustomerLedgers key={orgId} companies={companies.data?.data ?? []} jobs={jobs.data?.data ?? []} load={exportJson}
             sync={onSubmit(async (data) => {
               const query = new URLSearchParams({ organisation_id: orgId!, company_id: String(data.get('company')) });
               await api(session, '/customer-ledgers?' + query, { headers: { 'Idempotency-Key': crypto.randomUUID() } });
@@ -587,7 +632,7 @@ function Dashboard({ session }: { session: Session }) {
                 })),
             };
           }}
-          getUrl={async (id) => (await api<{ url: string }>(session, '/exports/' + id + orgQuery)).url} />
+          load={exportJson} />
       </Suspense>}
       {selected && page === 'exports' && <>
         <Panel title="Request a receipt workbook"><form className="export-form" onSubmit={onSubmit(async (data) => {

@@ -10,10 +10,10 @@ const batchSize = 50;
 const previewRows = 10;
 const formats = ['CSV', 'Excel', 'JSON'] as const;
 
-export default function AdvancedExport({ scope, list, getUrl }: {
+export default function AdvancedExport({ scope, list, load }: {
   scope: string;
   list: (offset: number, limit: number) => Promise<{ sources: Source[]; more: boolean }>;
-  getUrl: (id: string) => Promise<string>;
+  load: (id: string, signal?: AbortSignal) => Promise<unknown>;
 }) {
   const [candidate, setCandidate] = useState('');
   const [selected, setSelected] = useState<Source[]>([]);
@@ -34,9 +34,10 @@ export default function AdvancedExport({ scope, list, getUrl }: {
   const results = useQuery({
     queryKey: ['advanced-export-tables', scope, selected.map(({ id }) => id)], enabled: selected.length > 0, gcTime: 0,
     queryFn: async ({ signal }) => Promise.all(selected.map(async (source) => {
-      const response = await fetch(await getUrl(source.id), { signal, credentials: 'omit' });
-      if (!response.ok) throw new Error(`${source.label} for ${source.company} is unavailable. Remove it or sync it again.`);
-      return { ...source, rows: reportTable(await response.json()).rows };
+      const payload = await load(source.id, signal).catch(() => {
+        throw new Error(`${source.label} for ${source.company} is unavailable. Remove it or sync it again.`);
+      });
+      return { ...source, rows: reportTable(payload).rows };
     })),
   });
   const canIncludeCompany = selected.some((source) => source.companyMaster) && selected.some((source) => !source.companyMaster);

@@ -9,23 +9,21 @@ const columnPageSize = 32;
 const descriptions: Record<string, string> = {
   'stock-item-balances': 'Tally returned an empty Stock Summary. These are the stock item balances returned for the requested end date. Compare them with Tally’s stock valuation before use.',
   'order-vouchers': 'Tally returned an empty native report. These are matching order vouchers dated within the selected period. Outstanding quantities require the native order report.',
+  'register-vouchers': 'TallyPrime in Educational mode does not accept these report dates, so these are the matching vouchers dated within the selected period, read one day at a time. Totals and outstanding quantities require the native report on a 1st, 2nd or 31st.',
   'stock-movements': 'Each row is a captured stock line with its voucher identity, batch allocations and source path.',
   'native-report-empty': 'Tally returned no report rows. Check the period and whether the relevant features are enabled in the company.',
   'voucher-detail': 'These rows show source voucher fields and their original paths. Use Tally’s native reports for reconciliation and filing.',
 };
 
-export default function ReportResult({ scope, id, label, company, getUrl }: {
-  scope: string; id: string; label: string; company: string; getUrl: () => Promise<string>;
+export default function ReportResult({ scope, id, label, company, load }: {
+  scope: string; id: string; label: string; company: string; load: (signal?: AbortSignal) => Promise<unknown>;
 }) {
   const [page, setPage] = useState(0);
   const [columnPage, setColumnPage] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
-  const result = useQuery({ queryKey: ['report-result', scope, id], gcTime: 0, queryFn: async ({ signal }) => {
-    const response = await fetch(await getUrl(), { signal, credentials: 'omit' });
-    if (!response.ok) throw new Error('Report unavailable. Fetch it again if the stored export has expired.');
-    return reportTable(await response.json());
-  } });
+  const result = useQuery({ queryKey: ['report-result', scope, id], gcTime: 0,
+    queryFn: async ({ signal }) => reportTable(await load(signal)) });
   async function download(format: 'CSV' | 'Excel') {
     const table = result.data;
     if (!table?.columns.length) return;

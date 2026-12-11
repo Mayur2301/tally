@@ -5,13 +5,15 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { TallyClient } from '../../../../packages/tally-engine/src/index.ts';
+import { RefusedRequest, TallyClient } from '../../../../packages/tally-engine/src/index.ts';
 import { datasets, sourceCollections, type SourceCollection } from '../../../../packages/types/src/index.ts';
+import { uploadLimitBytes } from '../../../../packages/types/src/parts.ts';
 import { receiptCsv } from '../../../../packages/report-engine/src/formats.ts';
 import { previewCustomReport } from '../../../../packages/report-engine/src/custom.ts';
 import { writeWorkbook } from '../../../../packages/report-engine/src/index.ts';
 import { companyName, periodSchema, reportSchema } from '../../../../packages/validation/src/index.ts';
 import type { Settings, ConnectorState } from '../contract.ts';
+import { PermanentError, readJson } from './read-json.ts';
 
 const settingsSchema = z.object({
   api: z.union([z.literal(''), z.url()]),
@@ -68,7 +70,7 @@ class CloudError extends Error {
   constructor(readonly status: number) { super(`Cloud request failed (HTTP ${status})`); }
 }
 
-async function request(path: string, body?: unknown, binary?: Uint8Array, lease?: string, contentType = xlsx) {
+async function request(path: string, body?: unknown, binary?: Uint8Array, lease?: string, contentType = xlsx, parts?: number) {
   if (!stored.settings.api) throw new Error('Enter the cloud API origin');
   const headers = new Headers();
   if (path === '/poll') {
@@ -83,46 +85,57 @@ async function request(path: string, body?: unknown, binary?: Uint8Array, lease?
   if (binary && lease) {
     headers.set('Content-Type', contentType);
     headers.set('X-Lease-Id', lease);
+    // The final upload of a divided result is the index of the parts already sent.
+    if (parts) headers.set('X-Tally-Parts', String(parts));
     payload = Uint8Array.from(binary);
   } else if (body !== undefined) {
     headers.set('Content-Type', 'application/json');
     payload = JSON.stringify(body);
   }
+  // An upload of several MiB on a slow connection needs longer than a status call.
   const result = await fetch(new URL('/api/v1/connector' + path, stored.settings.api), {
-    method: 'POST', headers, body: payload, redirect: 'error', signal: AbortSignal.timeout(45_000),
+    method: 'POST', headers, body: payload, redirect: 'error', signal: AbortSignal.timeout(binary ? 120_000 : 45_000),
   });
   if (!result.ok) throw new CloudError(result.status);
   return result.status === 204 ? undefined : result.json();
 }
 
-function schedule() {
+function schedule(seconds?: number) {
   clearTimeout(timer);
   if (!stored.id || quitting) return;
-  const delay = Math.min(600, stored.settings.pollSeconds * 2 ** Math.min(failures, 5));
-  timer = setTimeout(() => void poll(), delay * 1000 * (0.85 + Math.random() * 0.3));
+  const delay = seconds ?? Math.min(600, stored.settings.pollSeconds * 2 ** Math.min(failures, 5)) * (0.85 + Math.random() * 0.3);
+  timer = setTimeout(() => void poll(), delay * 1000);
 }
 
-async function execute(job: z.infer<typeof jobSchema>) {
+type Job = z.infer<typeof jobSchema>;
+
+/** Runs one cloud job and reports its outcome. Returns whether the result was uploaded. */
+async function execute(job: Job) {
   const path = '/jobs/' + job.id;
   const claim = { lease_id: job.lease_id };
+  const { collection, dataset, period } = job.parameters;
+  const label = `${collection ?? dataset ?? 'receipts'}${period ? ' ' + period.from + ' to ' + period.to : ''}`;
   let directory: string | undefined;
+  // Reading a long range from Tally can outlast the five-minute lease, so the lease is renewed while the job runs.
+  let stage: 'processing' | 'uploading' = 'processing';
+  const renewal = setInterval(() => void request(path + '/progress', { ...claim, status: stage }).catch(() => undefined), 60_000);
+  let parts = 0;
   try {
     if (!stored.companies.includes(job.company)) throw new Error('Company is not authorised');
     await request(path + '/progress', { ...claim, status: 'processing' });
-    const { dataset, period, voucher_type, report, format, ledger, preview } = job.parameters;
+    const { voucher_type, report, format, preview } = job.parameters;
     let bytes: Uint8Array;
     let contentType = xlsx;
-    if (dataset === 'source-snapshot') {
-      const collection = job.parameters.collection;
-      if (!collection) throw new Error('The snapshot job is missing its source collection');
-      bytes = Buffer.from(JSON.stringify(await tally().sourceSnapshot(job.company, collection, period)));
-      contentType = 'application/json';
-    } else if (dataset) {
-      const data = await tally().dataset(job.company, dataset, period, voucher_type, ledger);
-      bytes = Buffer.from(JSON.stringify(data));
+    // Dataset and snapshot results are JSON. One too large for a single upload is sent as numbered parts as it is read.
+    const json = await readJson(job, tally(), (part, number) => {
+      stage = 'uploading';
+      return request(path + '/parts/' + number, undefined, part, job.lease_id, 'application/json');
+    });
+    if (json) {
+      ({ bytes, parts } = json);
       contentType = 'application/json';
     } else {
-      if (!period) throw new Error('The export is missing its reporting period');
+      if (!period) throw new PermanentError('The export is missing its reporting period');
       const extract = await tally().extract(job.company, period, voucher_type);
       if (preview) {
         bytes = Buffer.from(JSON.stringify(previewCustomReport(extract, report)));
@@ -137,16 +150,25 @@ async function execute(job: z.infer<typeof jobSchema>) {
         bytes = await readFile(file);
       }
     }
-    if (bytes.byteLength > 8388608) throw new Error('Export is larger than the cloud limit');
-    await request(path + '/result', undefined, bytes, job.lease_id, contentType);
-    log('Cloud export uploaded');
+    if (bytes.byteLength > uploadLimitBytes) throw new PermanentError('Export is larger than the cloud limit. Choose a shorter period');
+    stage = 'uploading';
+    await request(path + '/result', undefined, bytes, job.lease_id, contentType, parts || undefined);
+    log(`Cloud export uploaded (${label}${parts ? `, ${parts} parts` : ''})`);
+    return true;
   } catch (error) {
-    // Report why, so a refused multi-day request, a Tally timeout and an oversized upload can be told apart.
-    const reason = (error instanceof Error ? error.message : 'unknown error').replace(/[^\x20-\x7e]/gu, ' ').slice(0, 140);
-    const { collection, dataset, period } = job.parameters;
-    log(`Cloud export failed (${collection ?? dataset ?? 'receipts'}${period ? ' ' + period.from + ' to ' + period.to : ''}): ${reason}. The service may retry it.`);
-    await request(path + '/fail', claim).catch(() => undefined);
+    // Report why, so a refused request, a Tally timeout and an oversized upload can be told apart. A refusal would fail
+    // the same way on every attempt, so the service is told not to retry it.
+    const retry = !(error instanceof RefusedRequest || error instanceof PermanentError);
+    const reason = (error instanceof Error ? error.message : 'unknown error').replace(/[^\x20-\x7e]/gu, ' ').trim().replace(/\.+$/u, '');
+    log(`Cloud export failed (${label}): ${reason.length > 400 ? reason.slice(0, 397) + '...' : reason}. ` +
+      (retry ? 'The service may retry it.' : 'It was not retried because it would fail again.'));
+    await request(path + '/fail', retry ? claim : { ...claim, retry: false }).catch(async (failure: unknown) => {
+      // A cloud API that predates the retry field rejects it. Report the failure as before so the job does not stay leased.
+      if (!retry && failure instanceof CloudError && failure.status === 400) await request(path + '/fail', claim).catch(() => undefined);
+    });
+    return false;
   } finally {
+    clearInterval(renewal);
     if (directory) await rm(directory, { recursive: true, force: true });
   }
 }
@@ -156,11 +178,13 @@ function poll() {
   if (!stored.id || busy) return Promise.resolve();
   clearTimeout(timer);
   inFlight = (async () => {
+    let next: number | undefined;
     try {
       const { job } = z.object({ job: jobSchema.nullable() }).parse(await request('/poll'));
       cloud = 'Connected';
       failures = 0;
-      if (job) await execute(job);
+      // After a completed job, ask again straight away so that queued requests run back to back.
+      if (job && await execute(job)) next = 2;
     } catch (error) {
       const revoked = error instanceof CloudError && error.status === 401;
       cloud = revoked ? 'Pairing revoked' : 'Offline or unavailable';
@@ -171,7 +195,7 @@ function poll() {
       }
     } finally {
       inFlight = undefined;
-      schedule();
+      schedule(next);
     }
   })();
   return inFlight;

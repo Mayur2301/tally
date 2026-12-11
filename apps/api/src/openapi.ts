@@ -38,7 +38,6 @@ function route(summary: string, status: number, options: {
 
 const device = { auth: 'device' as const };
 const period = object({ from: { type: 'string', format: 'date' }, to: { type: 'string', format: 'date' } });
-const lease = object({ lease_id: uuid });
 const data = object({ data: list });
 const keyInput = object({ organisation_id: uuid, label: text, scopes: {
   type: 'array', items: { enum: ['companies:read','exports:read','exports:write'] },
@@ -153,6 +152,9 @@ export const openapi = {
       body: object({ organisation_id: uuid, company_id: uuid, period, voucher_type: text, report: { type: 'object' } }, ['company_id','period','report']),
       result: queued }) },
     '/exports/{id}': { get: route('Get a temporary signed export link', 200, { parameters: [organisation, jobId], result: object({ url: text, expires_in: { type: 'integer' } }) }) },
+    '/exports/{id}/parts': { get: route('Get temporary signed links to the parts of a divided JSON export, in order. ' +
+      'An export is divided when its file is an index with format "tally-workspace-parts": join the "key" array of every part.', 200,
+      { parameters: [organisation, jobId], result: object({ urls: { type: 'array', items: text }, expires_in: { type: 'integer' } }) }) },
     '/api-keys': {
       get: route('List API keys', 200, { parameters: [organisation], result: data }),
       post: route('Issue an API key', 201, { body: keyInput, result: object({ id: uuid, key: text, label: text, scopes: keyInput.properties.scopes, expires_at: text }) }),
@@ -169,8 +171,14 @@ export const openapi = {
     '/connector/logout': { post: route('Revoke the current device', 204, device) },
     '/connector/jobs/{id}/claim': { post: route('Claim a specified job', 200, { ...device, parameters: [jobId], result: object({ job: { type: 'object' } }) }) },
     '/connector/jobs/{id}/progress': { post: route('Renew a processing lease or start uploading', 204, { ...device, parameters: [jobId], body: object({ lease_id: uuid, status: { enum: ['processing','uploading'] } }) }) },
-    '/connector/jobs/{id}/result': { post: route('Upload the generated workbook', 204, { ...device, parameters: [jobId, leaseHeader], binary: true }) },
-    '/connector/jobs/{id}/fail': { post: route('Report a failed attempt', 204, { ...device, parameters: [jobId], body: lease }) },
+    '/connector/jobs/{id}/parts/{part}': { post: route('Upload one numbered part of a JSON result larger than one upload', 204, {
+      ...device, parameters: [jobId, { name: 'part', in: 'path', required: true, schema: { type: 'integer', minimum: 1, maximum: 64 } },
+        leaseHeader], body: { type: 'object' } }) },
+    '/connector/jobs/{id}/result': { post: route('Upload the generated workbook, or the index of the parts already uploaded', 204, {
+      ...device, parameters: [jobId, leaseHeader, { name: 'X-Tally-Parts', in: 'header', schema: { type: 'integer', minimum: 1, maximum: 64 },
+        description: 'Send with the index that completes a divided result: the number of parts uploaded.' }], binary: true }) },
+    '/connector/jobs/{id}/fail': { post: route('Report a failed attempt', 204, { ...device, parameters: [jobId],
+      body: object({ lease_id: uuid, retry: { type: 'boolean', description: 'false when the failure would repeat, so the job is not offered again.' } }, ['lease_id']) }) },
   },
 };
 import { datasets } from '../../../packages/types/src/index.ts';
