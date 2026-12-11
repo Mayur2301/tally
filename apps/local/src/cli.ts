@@ -17,7 +17,7 @@ async function main() {
       'receipt-type': { type: 'string', default: 'Receipt' },
       'native-totals': { type: 'string' },
       collection: { type: 'string' },
-      'batch-days': { type: 'string', default: '31' },
+      'batch-days': { type: 'string', default: '1' },
       snapshot: { type: 'string' },
       before: { type: 'string' },
       after: { type: 'string', default: '0' },

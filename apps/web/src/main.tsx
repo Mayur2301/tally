@@ -485,7 +485,7 @@ function Dashboard({ session }: { session: Session }) {
           capture={onSubmit(async (data) => {
             await api(session, '/source-snapshots', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() },
               body: JSON.stringify({ organisation_id: orgId, company_id: data.get('company'), collection: data.get('collection'),
-                ...(data.get('collection') === 'vouchers' && { period: { from: data.get('from'), to: data.get('to') } }),
+                ...(data.get('collection') === 'vouchers' && { period: { from: data.get('from'), to: data.get('from') } }),
               }),
             });
             await cache.invalidateQueries({ queryKey: ['whiteboard-snapshots', orgId] });

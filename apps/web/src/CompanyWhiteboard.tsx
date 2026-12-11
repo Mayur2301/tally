@@ -102,8 +102,7 @@ export default function CompanyWhiteboard({ scope, companies, list, getUrl, capt
         <input type="hidden" name="company" value={company.id} />
         <input type="hidden" name="collection" value={collection} />
         {collection === 'vouchers' && <>
-          <label>From<input required type="date" name="from" /></label>
-          <label>To<input required type="date" name="to" /></label>
+          <label>Day<input required type="date" name="from" /></label>
         </>}
         <button className="primary" disabled={busy || pending}>Capture {label(collection).toLowerCase()}</button>
       </form>

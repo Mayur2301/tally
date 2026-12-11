@@ -13,6 +13,7 @@ import { archiveBatches, archiveRecords, compareArchiveBatches } from '../packag
 import { fixture } from './mock-tally.ts';
 
 const range = { from: '2026-04-01', to: '2026-04-02' };
+const day = { from: '2026-04-01', to: '2026-04-01' };
 const sourceXml = (records: string) => '<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER>' +
   '<BODY><DATA><COLLECTION>' + records + '</COLLECTION></DATA></BODY></ENVELOPE>';
 
@@ -32,7 +33,6 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
     assert.match(body, /AllInventoryEntries\.BatchAllocations\.\*/u);
     assert.doesNotMatch(body, /<FILTER>|<SYSTEM /u);
     assert.match(body, /20260401/u);
-    assert.match(body, /20260402/u);
     return response.end(resultXml);
   }).listen(0, '127.0.0.1');
   context.after(() => server.close());
@@ -40,12 +40,13 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const client = new TallyClient('127.0.0.1', address.port);
-  const saved = await client.sourceSnapshot('Synthetic & Co', 'vouchers', range);
+  await assert.rejects(client.sourceSnapshot('Synthetic & Co', 'vouchers', range), /one day at a time/u);
+  const saved = await client.sourceSnapshot('Synthetic & Co', 'vouchers', day);
   assert.equal(saved.xml, xml);
   assert.equal(saved.sha256, createHash('sha256').update(xml).digest('hex'));
   assert.deepEqual(saved.records[0]?.['ALLOCATIONS.LIST'], [{ AMOUNT: '-12.3400', EMPTY: '' }, { AMOUNT: '0.0000' }]);
   resultXml = sourceXml('<VOUCHER><DATE>20260501</DATE></VOUCHER>');
-  await assert.rejects(client.sourceSnapshot('Synthetic & Co', 'vouchers', range), /outside the requested period/u);
+  await assert.rejects(client.sourceSnapshot('Synthetic & Co', 'vouchers', day), /outside the requested period/u);
 });
 
 test('SQLite resumes committed batches after failure and records refreshed revisions', async (context) => {

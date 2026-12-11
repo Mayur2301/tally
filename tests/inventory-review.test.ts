@@ -76,7 +76,9 @@ test('stock and order reports fetch scoped Tally XML and export populated rows',
       return response.end(wrapper('<VOUCHERTYPE NAME="Retail order"><PARENT>Sales Order</PARENT></VOUCHERTYPE>'));
     }
     if (body.includes('<TYPE>Voucher</TYPE>')) {
-      assert.match(body, /<SVTODATE TYPE="Date">20260430<\/SVTODATE>/u);
+      // Vouchers are requested one day at a time. Only the first day has vouchers.
+      assert.match(body, /<SVFROMDATE TYPE="Date">(\d{8})<\/SVFROMDATE><SVTODATE TYPE="Date">\1<\/SVTODATE>/u);
+      if (!body.includes('<SVFROMDATE TYPE="Date">20260401<')) return response.end(wrapper(''));
       return response.end(wrapper(voucherXml('Retail order', '0017') + voucherXml('Purchase Order', '0018') + voucherXml('Delivery Note', '0019')));
     }
     return response.end('<ENVELOPE></ENVELOPE>');

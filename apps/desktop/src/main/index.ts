@@ -321,7 +321,7 @@ else {
       const { archiveSource } = await import('../../../../packages/tally-engine/src/archive.ts');
       const { host, port } = stored.settings;
       const result = await archiveSource({ client: tally(), company, collection, dates: period,
-        connection: `${host}:${port}`, file: filePath, batchDays: 31, refresh });
+        connection: `${host}:${port}`, file: filePath, batchDays: 1, refresh });
       log(`Local archive contains ${result.records} records for this request (${result.reused} batches reused)`);
     }, true);
     let archiveFile: string | undefined;
