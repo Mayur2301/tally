@@ -22,6 +22,7 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
     '<ALLOCATIONS.LIST><AMOUNT>-12.3400</AMOUNT><EMPTY/></ALLOCATIONS.LIST>' +
     '<ALLOCATIONS.LIST><AMOUNT>0.0000</AMOUNT></ALLOCATIONS.LIST></VOUCHER>');
   let resultXml = xml;
+  let wantInventory = false;
   const server = createServer(async (request, response) => {
     const chunks: Uint8Array[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -30,7 +31,8 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
     assert.match(body, /<TYPE>Voucher<\/TYPE><FETCH>Date,VoucherTypeName/u);
     assert.match(body, /AllLedgerEntries\.BillAllocations\.\*/u);
     assert.match(body, /AllLedgerEntries\.BankAllocations\.\*/u);
-    assert.match(body, /AllInventoryEntries\.BatchAllocations\.\*/u);
+    // Stock lines are requested only on demand: they made one day 3 MiB and hung Tally.
+    assert.equal(/AllInventoryEntries/u.test(body), wantInventory);
     assert.doesNotMatch(body, /<FILTER>|<SYSTEM /u);
     assert.match(body, /20260401/u);
     return response.end(resultXml);
@@ -45,6 +47,9 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
   assert.equal(saved.xml, xml);
   assert.equal(saved.sha256, createHash('sha256').update(xml).digest('hex'));
   assert.deepEqual(saved.records[0]?.['ALLOCATIONS.LIST'], [{ AMOUNT: '-12.3400', EMPTY: '' }, { AMOUNT: '0.0000' }]);
+  wantInventory = true;
+  await client.sourceSnapshot('Synthetic & Co', 'vouchers', day, true);
+  wantInventory = false;
   resultXml = sourceXml('<VOUCHER><DATE>20260501</DATE></VOUCHER>');
   await assert.rejects(client.sourceSnapshot('Synthetic & Co', 'vouchers', day), /outside the requested period/u);
 });

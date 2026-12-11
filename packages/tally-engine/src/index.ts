@@ -33,10 +33,14 @@ const masterFetch: Partial<Record<SourceCollection, string>> = {
   'stock-items': 'Name, Parent, GUID, AlterID, BaseUnits, OpeningBalance, OpeningValue, ClosingBalance, ClosingValue',
 };
 
-// Proven on a 4,600-ledger company: one day returned in 0.5 seconds. Explicit inventory field names hung Tally.
+// Voucher header and accounting lines. On a 4,600-ledger company one day took 0.2 seconds and 352 KiB.
 const voucherSnapshotFetch = [
   'Date', 'VoucherTypeName', 'VoucherNumber', 'GUID', 'AlterID', 'PartyLedgerName', 'Narration',
   'AllLedgerEntries.*', 'AllLedgerEntries.BillAllocations.*', 'AllLedgerEntries.BankAllocations.*',
+].join(',');
+// Stock lines made the same day 3 MiB and hung Tally on a heavier day (10 Sep). Request them only for reports that
+// need them. Explicit inventory field names hung Tally, so keep the wildcard form that was tested.
+const voucherInventoryFetch = [
   'AllInventoryEntries.*', 'AllInventoryEntries.BatchAllocations.*', 'AllInventoryEntries.AccountingAllocations.*',
 ].join(',');
 
@@ -288,18 +292,18 @@ export class TallyClient {
   }
 
   /** Voucher records for a range, requested one day at a time so Tally never builds a large response. Capped so a job finishes within its lease. */
-  async voucherRecords(company: string, period: DateRange): Promise<Xml[]> {
+  async voucherRecords(company: string, period: DateRange, inventory = false): Promise<Xml[]> {
     const records: Xml[] = [];
     const last = Date.parse(period.to);
     if (!(last - Date.parse(period.from) < 62 * 86_400_000)) throw new Error('Choose a period of at most 62 days for this report');
     for (let day = Date.parse(period.from); day <= last; day += 86_400_000) {
       const date = new Date(day).toISOString().slice(0, 10);
-      records.push(...(await this.sourceSnapshot(company, 'vouchers', { from: date, to: date })).records);
+      records.push(...(await this.sourceSnapshot(company, 'vouchers', { from: date, to: date }, inventory)).records);
     }
     return records;
   }
 
-  async sourceSnapshot(company: string, collection: SourceCollection, dates?: DateRange) {
+  async sourceSnapshot(company: string, collection: SourceCollection, dates?: DateRange, inventory = false) {
     if (!Object.hasOwn(sourceCollections, collection)) throw new Error('Unsupported source collection');
     const type = sourceCollections[collection];
     const period = collection === 'vouchers' ? periodSchema.parse(dates) : undefined;
@@ -315,7 +319,7 @@ export class TallyClient {
       // field with *, made Tally build all vouchers in the company first: over 80 seconds for one day on a large
       // company, ending in a Tally crash. Do not add a FILTER here, and test field lists on one day before widening.
       const id = 'Tally Workspace Vouchers';
-      const tdl = `<TDL><TDLMESSAGE><COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>${voucherSnapshotFetch}</FETCH></COLLECTION></TDLMESSAGE></TDL>`;
+      const tdl = `<TDL><TDLMESSAGE><COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>${voucherSnapshotFetch}${inventory ? "," + voucherInventoryFetch : ""}</FETCH></COLLECTION></TDLMESSAGE></TDL>`;
       const xml = await this.send(envelope('Collection', id, selection + dateVariables(period), tdl));
       const { body, status } = decodeResponse(xml);
       const data = object(body?.DATA);
@@ -392,7 +396,7 @@ export class TallyClient {
     }
     const period = periodSchema.parse(dates);
     if (dataset === 'stock-movement-detail') {
-      const records = await this.voucherRecords(name, period);
+      const records = await this.voucherRecords(name, period, true);
       const evidence = inventoryEvidence(records);
       const data = evidence.movements.map(({ ordinal, voucher, ...line }) => ({
         date: voucher.date, voucherType: voucher.type, voucherNumber: voucher.number, party: voucher.party,
@@ -401,7 +405,7 @@ export class TallyClient {
       return { company: name, dataset, period, data, layout: 'stock-movements', accounting_status: 'unreconciled' };
     }
     if (Object.hasOwn(voucherDetailSections, dataset)) {
-      const records = await this.voucherRecords(name, period);
+      const records = await this.voucherRecords(name, period, dataset !== 'bank-allocation-report');
       const section = voucherDetailSections[dataset as keyof typeof voucherDetailSections];
       const data = records.flatMap((record) =>
         (transactionLines(record).get(section) ?? []).map((line) => ({
@@ -425,7 +429,7 @@ export class TallyClient {
       }
       if (emptyEnvelope && (dataset === 'sales-orders-report' || dataset === 'purchase-orders-report')) {
         const kind = dataset === 'sales-orders-report' ? 'Sales Order' : 'Purchase Order';
-        const source = { records: await this.voucherRecords(name, period) };
+        const source = { records: await this.voucherRecords(name, period, true) };
         const { records: types } = await this.sourceSnapshot(name, 'voucher-types');
         const supported = orderVoucherTypes(kind, types);
         const data = source.records.filter((row) => supported.has(voucherSummary(row).type.toLowerCase()));
