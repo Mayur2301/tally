@@ -140,8 +140,11 @@ async function execute(job: z.infer<typeof jobSchema>) {
     if (bytes.byteLength > 8388608) throw new Error('Export is larger than the cloud limit');
     await request(path + '/result', undefined, bytes, job.lease_id, contentType);
     log('Cloud export uploaded');
-  } catch {
-    log('Cloud export failed. The service may retry it.');
+  } catch (error) {
+    // Report why, so a refused multi-day request, a Tally timeout and an oversized upload can be told apart.
+    const reason = (error instanceof Error ? error.message : 'unknown error').replace(/[^\x20-\x7e]/gu, ' ').slice(0, 140);
+    const { collection, dataset, period } = job.parameters;
+    log(`Cloud export failed (${collection ?? dataset ?? 'receipts'}${period ? ' ' + period.from + ' to ' + period.to : ''}): ${reason}. The service may retry it.`);
     await request(path + '/fail', claim).catch(() => undefined);
   } finally {
     if (directory) await rm(directory, { recursive: true, force: true });
