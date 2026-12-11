@@ -26,11 +26,11 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
     for await (const chunk of request) chunks.push(chunk);
     const body = Buffer.concat(chunks).toString();
     if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
-    assert.match(body, /<TYPE>Voucher<\/TYPE><FETCH>\*, AllLedgerEntries\.\*/u);
+    assert.match(body, /<TYPE>Voucher<\/TYPE><FETCH>Date,VoucherTypeName/u);
     assert.match(body, /AllLedgerEntries\.BillAllocations\.\*/u);
     assert.match(body, /AllLedgerEntries\.BankAllocations\.\*/u);
     assert.match(body, /AllInventoryEntries\.BatchAllocations\.\*/u);
-    assert.match(body, /\$\$DayOfDate:\$Date\) &lt;= 20260402/u);
+    assert.doesNotMatch(body, /<FILTER>|<SYSTEM /u);
     assert.match(body, /20260401/u);
     assert.match(body, /20260402/u);
     return response.end(resultXml);

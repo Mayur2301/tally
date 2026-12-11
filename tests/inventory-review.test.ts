@@ -76,8 +76,7 @@ test('stock and order reports fetch scoped Tally XML and export populated rows',
       return response.end(wrapper('<VOUCHERTYPE NAME="Retail order"><PARENT>Sales Order</PARENT></VOUCHERTYPE>'));
     }
     if (body.includes('<TYPE>Voucher</TYPE>')) {
-      assert.match(body, /AllInventoryEntries\.BatchAllocations\.OrderAllocations\.\*/u);
-      assert.match(body, /&lt;= 20260430/u);
+      assert.match(body, /<SVTODATE TYPE="Date">20260430<\/SVTODATE>/u);
       return response.end(wrapper(voucherXml('Retail order', '0017') + voucherXml('Purchase Order', '0018') + voucherXml('Delivery Note', '0019')));
     }
     return response.end('<ENVELOPE></ENVELOPE>');

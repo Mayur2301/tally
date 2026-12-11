@@ -26,27 +26,19 @@ const collections = {
   Ledger: ['Name', 'Parent', 'OpeningBalance', 'ClosingBalance'],
 } as const;
 
-// TDL's top-level wildcard does not request methods inside voucher subcollections.
+// FETCH * on large masters returns about 190 tags per record (75 MiB for 4,586 ledgers), which exceeds the 16 MiB
+// response cap and the cloud upload cap. These explicit lists keep the identifying, balance and tax fields.
+const masterFetch: Partial<Record<SourceCollection, string>> = {
+  ledgers: 'Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, CreditLimit, PartyGSTIN',
+  'stock-items': 'Name, Parent, GUID, AlterID, BaseUnits, OpeningBalance, OpeningValue, ClosingBalance, ClosingValue',
+};
+
+// Proven on a 4,600-ledger company: one day returned in 0.5 seconds. Explicit inventory field names hung Tally.
 const voucherSnapshotFetch = [
-  '*',
-  'AllLedgerEntries.*',
-  'AllLedgerEntries.BillAllocations.*',
-  'AllLedgerEntries.BankAllocations.*',
-  'GSTDetails.*',
-  'GSTDetails.RateDetails.*',
-  'AllLedgerEntries.CategoryAllocations.*',
-  'AllLedgerEntries.CategoryAllocations.CostCentreAllocations.*',
-  ...['AllInventoryEntries', 'InventoryEntriesIn', 'InventoryEntriesOut', 'AllLedgerEntries.InventoryAllocations'].flatMap((entry) => [
-    `${entry}.*`, `${entry}.BatchAllocations.*`, `${entry}.OrderAllocations.*`,
-    `${entry}.BatchAllocations.OrderAllocations.*`,
-    `${entry}.GSTDetails.*`, `${entry}.GSTDetails.RateDetails.*`,
-    `${entry}.AccountingAllocations.*`, `${entry}.AccountingAllocations.BillAllocations.*`,
-  ]),
-  'CategoryEntry.*',
-  'CategoryEntry.EmployeeEntries.*',
-  'CategoryEntry.EmployeeEntries.PayHeadAllocations.*',
-  'AttendanceEntries.*',
-].join(', ');
+  'Date', 'VoucherTypeName', 'VoucherNumber', 'GUID', 'AlterID', 'PartyLedgerName', 'Narration',
+  'AllLedgerEntries.*', 'AllLedgerEntries.BillAllocations.*', 'AllLedgerEntries.BankAllocations.*',
+  'AllInventoryEntries.*', 'AllInventoryEntries.BatchAllocations.*', 'AllInventoryEntries.AccountingAllocations.*',
+].join(',');
 
 function envelope(type: 'Data' | 'Collection', id: string, variables: string, tdl = '') {
   return '<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST>' +
@@ -243,7 +235,7 @@ export class TallyClient {
   private readonly endpoint: URL;
   private readonly timeoutMs: number;
 
-  constructor(host = '127.0.0.1', port = 9000, timeoutMs = 30_000) {
+  constructor(host = '127.0.0.1', port = 9000, timeoutMs = 120_000) {
     if (!/^(?:[a-z0-9][a-z0-9.-]*|\[[a-f0-9:]+\])$/iu.test(host) ||
         !Number.isInteger(port) || port < 1 || port > 65535 ||
         !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000) {
@@ -301,18 +293,43 @@ export class TallyClient {
     const period = collection === 'vouchers' ? periodSchema.parse(dates) : undefined;
     if (!period && dates) throw new Error('Only voucher snapshots accept a date range');
     const selection = await this.companySelection(company);
+    if (period) {
+      // Tally limits a Voucher collection to SVFROMDATE..SVTODATE itself. Adding a TDL date FILTER, or fetching every
+      // field with *, made Tally build all vouchers in the company first: over 80 seconds for one day on a large
+      // company, ending in a Tally crash. Do not add a FILTER here, and test field lists on one day before widening.
+      const id = 'Tally Workspace Vouchers';
+      const tdl = `<TDL><TDLMESSAGE><COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>${voucherSnapshotFetch}</FETCH></COLLECTION></TDLMESSAGE></TDL>`;
+      const xml = await this.send(envelope('Collection', id, selection + dateVariables(period), tdl));
+      const { body, status } = decodeResponse(xml);
+      const data = object(body?.DATA);
+      if (status !== '1' || !data || !Object.hasOwn(data, 'COLLECTION')) {
+        throw new Error('Tally did not return a successful source collection');
+      }
+      const nodes = object(data.COLLECTION);
+      const records = list(nodes?.VOUCHER).map((record) => {
+        const node = object(record);
+        if (!node) throw new Error('Unsupported source record layout');
+        return node;
+      });
+      const from = period.from.replaceAll('-', '');
+      const to = period.to.replaceAll('-', '');
+      if (records.some((record) => {
+        const date = value(record.DATE);
+        return !/^\d{8}$/u.test(date) || date < from || date > to;
+      })) throw new Error('Tally returned vouchers outside the requested period or without a verifiable date');
+      return {
+        company, collection, period, sourceType: type, records, xml,
+        sha256: createHash('sha256').update(xml, 'utf8').digest('hex'),
+        extractedAt: new Date().toISOString(), mappingVersion: 1, accountingStatus: 'unreconciled' as const,
+      };
+    }
     const id = 'Tally Workspace Source';
-    const voucherFilter = '<FILTER>WorkspaceVoucherPeriod</FILTER>';
-    const dateKey = '($$YearOfDate:$Date * 10000 + $$MonthOfDate:$Date * 100 + $$DayOfDate:$Date)';
-    const fromKey = period?.from.replaceAll('-', '');
-    const toKey = period?.to.replaceAll('-', '');
-    const formula = `<SYSTEM TYPE="Formulae" NAME="WorkspaceVoucherPeriod">${dateKey} &gt;= ${fromKey} AND ${dateKey} &lt;= ${toKey}</SYSTEM>`;
     const companyFilter = '<FILTER>WorkspaceSourceCompany</FILTER>';
     const companyFormula = '<SYSTEM TYPE="Formulae" NAME="WorkspaceSourceCompany">$Name = ##SVCurrentCompany</SYSTEM>';
     const tdl = '<TDL><TDLMESSAGE>' +
-      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>${collection === 'vouchers' ? voucherSnapshotFetch : '*'}</FETCH>${period ? voucherFilter : collection === 'company' ? companyFilter : ''}</COLLECTION>` +
-      (period ? formula : collection === 'company' ? companyFormula : '') + '</TDLMESSAGE></TDL>';
-    const xml = await this.send(envelope('Collection', id, selection + (period ? dateVariables(period) : ''), tdl));
+      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>${masterFetch[collection] ?? '*'}</FETCH>${collection === 'company' ? companyFilter : ''}</COLLECTION>` +
+      (collection === 'company' ? companyFormula : '') + '</TDLMESSAGE></TDL>';
+    const xml = await this.send(envelope('Collection', id, selection, tdl));
     const { body, status } = decodeResponse(xml);
     const data = object(body?.DATA);
     if (status !== '1' || !data || !Object.hasOwn(data, 'COLLECTION')) {
@@ -333,12 +350,8 @@ export class TallyClient {
       (records.length !== 1 || value(records[0]?.NAME ?? records[0]?.['@_NAME']) !== company)) {
       throw new Error('Tally did not verify the requested company identity');
     }
-    if (period && records.some((record) => {
-      const date = value(record.DATE);
-      return !/^\d{8}$/u.test(date) || date < period.from.replaceAll('-', '') || date > period.to.replaceAll('-', '');
-    })) throw new Error('Tally returned vouchers outside the requested period or without a verifiable date');
     return {
-      company, collection, period, sourceType: type, records, xml,
+      company, collection, period: undefined, sourceType: type, records, xml,
       sha256: createHash('sha256').update(xml, 'utf8').digest('hex'),
       extractedAt: new Date().toISOString(), mappingVersion: 1, accountingStatus: 'unreconciled' as const,
     };
