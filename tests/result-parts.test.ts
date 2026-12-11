@@ -181,18 +181,21 @@ test('a voucher snapshot of several days arrives as one verified snapshot per da
   assert.ok(!('sha256' in joined) && !('xml' in joined), 'a joined range carries one hash per day, not a single one');
 });
 
-test('a range of more than 31 days is not queued as one snapshot', async (t) => {
+test('a voucher range is queued for up to 31 days, and only for a connector that reads one day at a time', async (t) => {
   const user = crypto.randomUUID();
   const company = crypto.randomUUID();
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   let queued: unknown;
+  let version: string | null = '1.0.14';
   globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.pathname === '/auth/v1/user') return Response.json({ id: user });
     if (url.pathname.endsWith('/consume_tally_rate')) return Response.json(true);
     if (url.pathname.endsWith('/organisation_members')) return Response.json([{ role: 'owner' }]);
-    if (url.pathname.endsWith('/tally_companies')) return Response.json([{ devices: { source_snapshots: true, revoked_at: null } }]);
+    if (url.pathname.endsWith('/tally_companies')) {
+      return Response.json([{ devices: { source_snapshots: true, revoked_at: null, connector_version: version } }]);
+    }
     if (url.pathname.endsWith('/queue_tally_export')) {
       queued = JSON.parse(String(init?.body)).p_params;
       return Response.json(job);
@@ -208,6 +211,20 @@ test('a range of more than 31 days is not queued as one snapshot', async (t) => 
   assert.equal((await capture('2026-09-01', '2026-09-30')).status, 202);
   assert.deepEqual(queued, { dataset: 'source-snapshot', collection: 'vouchers', period: { from: '2026-09-01', to: '2026-09-30' } });
   assert.equal((await capture('2026-08-01', '2026-08-31')).status, 202, 'a 31 day range is the most allowed');
+  // Connector 1.0.13 and earlier read one day only, so a longer range would fail on every attempt.
+  queued = undefined;
+  for (const older of ['1.0.13', '1.0.0', '0.9.9', null]) {
+    version = older;
+    const refused = await capture('2026-09-09', '2026-09-10');
+    assert.equal(refused.status, 409, String(older));
+    assert.match(JSON.stringify(await refused.json()), /Install Connector 1\.0\.14 or newer/u);
+    assert.equal((await capture('2026-09-09', '2026-09-09')).status, 202, 'one day works with any connector');
+  }
+  assert.equal(queued !== undefined, true);
+  for (const newer of ['1.0.14', '1.0.20', '1.1.0', '2.0.0']) {
+    version = newer;
+    assert.equal((await capture('2026-09-09', '2026-09-11')).status, 202, newer);
+  }
 });
 
 test('a failure that would repeat is reported without retry and the job is not offered again', async (t) => {

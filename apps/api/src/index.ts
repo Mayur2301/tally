@@ -479,6 +479,14 @@ api.post('/exports', (c) => queueExport(c, false));
 api.post('/reports/custom', (c) => queueExport(c, true));
 api.post('/reports/custom/preview', (c) => queueExport(c, true, true));
 
+/** Whether a connector reports at least version 1.0.<patch>. Any later minor or major version also qualifies. */
+function connectorAtLeast(reported: string | null | undefined, patch: number) {
+  const version = /^(\d{1,5})\.(\d{1,5})\.(\d{1,5})$/u.exec(reported ?? '');
+  if (!version) return false;
+  const [major, minor, current] = version.slice(1).map(Number) as [number, number, number];
+  return major > 1 || (major === 1 && (minor > 0 || current >= patch));
+}
+
 async function queueDataset(c: Context<{ Bindings: Env; Variables: Variables }>, dataset: (typeof datasets)[number]) {
   const { actor, db } = c.var;
   const organisation = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
@@ -495,10 +503,8 @@ async function queueDataset(c: Context<{ Bindings: Env; Variables: Variables }>,
       .eq('id', company).eq('organisation_id', organisation).eq('enabled', true)
       .returns<{ devices: { connector_version: string | null; revoked_at: string | null } }[]>().maybeSingle());
     if (!assigned || assigned.devices.revoked_at) fail(409, 'Company unavailable');
-    const version = /^(\d{1,5})\.(\d{1,5})\.(\d{1,5})$/u.exec(assigned.devices.connector_version ?? '');
     const minimumPatch = dataset === 'stock-movement-detail' ? 7 : detailReport ? 6 : 5;
-    if (!version || Number(version[1]) < 1 ||
-        (Number(version[1]) === 1 && Number(version[2]) === 0 && Number(version[3]) < minimumPatch)) {
+    if (!connectorAtLeast(assigned.devices.connector_version, minimumPatch)) {
       fail(409, `Install Connector 1.0.${minimumPatch} or newer and synchronise it before fetching this report`);
     }
   }
@@ -519,11 +525,15 @@ api.post('/source-snapshots', async (c) => {
   await membership(db, actor, organisation_id, undefined, true);
   sourceSnapshotInput.parse({ collection, period });
   const key = z.string().min(8).max(128).parse(c.req.header('Idempotency-Key'));
-  const company = checked(await db.from('tally_companies').select('devices!inner(source_snapshots,revoked_at)')
+  const company = checked(await db.from('tally_companies').select('devices!inner(source_snapshots,revoked_at,connector_version)')
     .eq('id', company_id).eq('organisation_id', organisation_id).eq('enabled', true)
-    .returns<{ devices: { source_snapshots: boolean; revoked_at: string | null } }[]>().maybeSingle());
+    .returns<{ devices: { source_snapshots: boolean; revoked_at: string | null; connector_version: string | null } }[]>().maybeSingle());
   if (!company || company.devices.revoked_at) fail(409, 'Company unavailable');
   if (!company.devices.source_snapshots) fail(409, 'Update the assigned connector and synchronise it before capturing source snapshots');
+  // Earlier connectors read one day only and would fail a longer range on every attempt.
+  if (period && period.from !== period.to && !connectorAtLeast(company.devices.connector_version, 14)) {
+    fail(409, 'Install Connector 1.0.14 or newer and synchronise it before capturing more than one day of vouchers');
+  }
   const id = checked(await db.rpc('queue_tally_export', {
     p_org: organisation_id, p_company: company_id, p_actor: actor.id, p_key: key,
     p_params: { dataset: 'source-snapshot', collection, ...(period && { period }) },

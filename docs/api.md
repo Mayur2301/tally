@@ -8,7 +8,7 @@ For session-token requests, include `organisation_id` as documented. For scoped 
 
 A JSON result of more than 8 MiB is stored as numbered parts of about 4 MiB (at most 64) and a small index. `GET /api/v1/exports/{id}` then returns a link to the index, a JSON object whose `format` is `tally-workspace-parts`, `version` is 1, and whose `key` names the array the parts carry (`data` for datasets, `records` for a voucher snapshot) with `parts` and `bytes`, the byte length of each part. Call `GET /api/v1/exports/{id}/parts` for `{ "urls": [...] }`, short-lived signed links to the parts in order. Download them all, check each length against `bytes`, and concatenate the `key` array of every part. The result is the index without its `format`, `version`, `key`, `parts` and `bytes` fields, and with that array. Results that fit one upload are unchanged, so check for the index only when the file is small and has this `format`. Parts expire with the export.
 
-A voucher snapshot may cover up to 31 days (`period` in `POST /api/v1/source-snapshots`). Each day is one part, and the joined result lists the SHA-256 and voucher count of every day under `days`.
+A voucher snapshot may cover up to 31 days (`period` in `POST /api/v1/source-snapshots`). Each day is one part, and the joined result lists the SHA-256 and voucher count of every day under `days`. A range longer than one day needs Connector 1.0.14 or newer, because earlier connectors read one day only. The API answers HTTP 409 for a company assigned to an older connector.
 
 A job whose request cannot succeed, such as dates TallyPrime refuses, reports a `failed` status without being retried. Read the reason in the connector's activity list.
 

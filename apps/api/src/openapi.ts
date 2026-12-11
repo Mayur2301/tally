@@ -62,7 +62,7 @@ export const openapi = {
   } },
   paths: {
     ...datasetRoutes,
-    '/source-snapshots': { post: route('Queue a raw source snapshot as a workspace owner', 202, {
+    '/source-snapshots': { post: route('Queue a raw source snapshot as a workspace owner. A voucher range of up to 31 days needs Connector 1.0.14 or newer.', 202, {
       parameters: [keyHeader], body: object({ organisation_id: uuid, company_id: uuid, collection: text, period },
         ['organisation_id', 'company_id', 'collection']), result: object({ job_id: uuid }),
     }) },
