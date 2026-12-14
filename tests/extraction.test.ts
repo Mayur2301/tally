@@ -11,7 +11,7 @@ import ExcelJS from 'exceljs';
 import { receiptTotals, reconcile, writeWorkbook } from '../packages/report-engine/src/index.ts';
 import { receiptCsv } from '../packages/report-engine/src/formats.ts';
 import { TallyClient } from '../packages/tally-engine/src/index.ts';
-import { fixture, fixtureVouchers, mockTally, periodResponse, requestedDay, voucherCollection } from './mock-tally.ts';
+import { fixture, fixtureVouchers, mockTally, periodResponse, requestText, requestedDay, voucherCollection } from './mock-tally.ts';
 
 const period = { from: '2026-04-01', to: '2026-04-30' };
 const run = promisify(execFile);
@@ -120,8 +120,9 @@ test('deduplicates identical GUIDs and rejects conflicting snapshots', async (t)
   assert.ok(entry);
   let second = entry;
   const server = createServer(async (request, response) => {
-    let body = '';
-    for await (const chunk of request) body += chunk;
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = requestText(chunks);
     const day = body.includes('<ID>Tally Workspace Vouchers</ID>') ? requestedDay(body) : undefined;
     response.end(body.includes('<ID>Tally Workspace Period</ID>') ? periodResponse(body)
       : day ? voucherCollection(day === '20260405' ? [...vouchers, second] : [])

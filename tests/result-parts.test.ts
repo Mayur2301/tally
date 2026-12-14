@@ -6,7 +6,7 @@ import worker from '../apps/api/src/index.ts';
 import { PermanentError, readJson, type JsonJob } from '../apps/desktop/src/main/read-json.ts';
 import { RefusedRequest, TallyClient } from '../packages/tally-engine/src/index.ts';
 import { joinParts, partFileName, partsFormat, splitIntoParts, uploadLimitBytes, type PartsIndex } from '../packages/types/src/parts.ts';
-import { fixture, periodResponse, requestedDay, voucherCollection } from './mock-tally.ts';
+import { fixture, periodResponse, requestText, requestedDay, voucherCollection, voucherTypeCollection } from './mock-tally.ts';
 
 const env = { WEB_ORIGIN: 'https://workspace.example', SUPABASE_URL: 'https://supabase.synthetic.example', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-key' };
 const org = crypto.randomUUID();
@@ -334,9 +334,10 @@ async function educationalTally(t: { after: (callback: () => void) => void }, na
   const server = createServer(async (request, response) => {
     const chunks: Uint8Array[] = [];
     for await (const chunk of request) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString();
+    const body = requestText(chunks);
     if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
     if (body.includes('<ID>Tally Workspace Period</ID>')) return response.end(periodResponse(body, (date) => /(?:01|02|31)$/u.test(date)));
+    if (body.includes('<TYPE>VoucherType</TYPE>')) return response.end(voucherTypeCollection([]));
     const day = requestedDay(body)!;
     return response.end(voucherCollection(Array.from({ length: perDay }, (_, number) =>
       `<VOUCHER VCHTYPE="Sales"><DATE>${day}</DATE><GUID>guid-${day}-${number}</GUID><VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>` +

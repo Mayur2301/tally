@@ -49,7 +49,7 @@ export default function CustomerLedgers({ companies, jobs, load, sync, busy }: {
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
   const company = companies.find(({ id }) => id === selection) ?? companies[0];
-  const related = jobs.filter((job) => job.company_id === company?.id && ['ledgers', 'customer-ledgers'].includes(job.dataset ?? ''));
+  const related = jobs.filter((job) => job.company_id === company?.id && job.dataset === 'customer-ledgers');
   const latest = related[0];
   const completed = related.find((job) => job.status === 'completed');
   const result = useQuery({
@@ -58,13 +58,14 @@ export default function CustomerLedgers({ companies, jobs, load, sync, busy }: {
     gcTime: 0,
     queryFn: async ({ signal }) => {
       const payload = await load(completed!.id, signal) as { dataset?: unknown; data?: unknown } | null;
-      if (!['ledgers', 'customer-ledgers'].includes(String(payload?.dataset)) || !Array.isArray(payload?.data)) throw new Error('Invalid ledger export.');
+      if (payload?.dataset !== 'customer-ledgers' || !Array.isArray(payload.data)) throw new Error('Invalid ledger export.');
       const records: Record<string, unknown>[] = payload.data;
+      // The connector asks Tally for the ledgers under Sundry Debtors, so a row's group can be a group below it.
       return records.flatMap((row: Record<string, unknown>) => {
         if (!row || typeof row !== 'object') return [];
         const name = field(row.NAME) || field(row['@_NAME']);
         const group = field(row.PARENT);
-        return name && group.toLowerCase() === 'sundry debtors'
+        return name
           ? [{ name, group, opening: field(row.OPENINGBALANCE), closing: field(row.CLOSINGBALANCE), fields: ledgerFields(row) }] : [];
       }).sort((a, b) => a.name.localeCompare(b.name));
     },
@@ -116,7 +117,7 @@ export default function CustomerLedgers({ companies, jobs, load, sync, busy }: {
     {pending && <p role="status">Sync in progress. Keep TallyPrime and the paired connector open.</p>}
     {latest && ['failed', 'expired', 'cancelled'].includes(latest.status) && <p role="status">Latest sync {latest.status}.</p>}
     {!completed && !pending && <p>Sync this company to view its Sundry Debtors ledgers.</p>}
-    {completed && result.isPending && <p role="status">Loading customer ledgersâ€¦</p>}
+    {completed && result.isPending && <p role="status">Loading customer ledgers…</p>}
     {result.error && <p role="alert">{result.error.message}</p>}
     {result.data && <>
       <label>Filter customers<input value={filter} onChange={(event) => { setFilter(event.target.value); setLimit(50); }} /></label>

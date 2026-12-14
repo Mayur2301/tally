@@ -22,3 +22,14 @@ test('report tables handle empty results and keep repeated nested values in sepa
   assert.deepEqual(table.columns, ['VOUCHERNUMBER', 'INVENTORY.LIST / STOCKITEMNAME', 'INVENTORY.LIST / STOCKITEMNAME [2]']);
   assert.deepEqual(Object.values(table.rows[0]!), ['0007', 'First', 'Second']);
 });
+
+test('a native report with a single row stays one row instead of one per tag', () => {
+  // Tally's Sales Register for a range within one month is one period followed by its totals.
+  const month = reportTable({ layout: 'native-xml-tree', data: [{ ENVELOPE: [
+    { DSPPERIOD: [{ '#text': 'August' }] },
+    { DSPACCINFO: [{ DSPCRAMT: [{ DSPCRAMTA: [{ '#text': '15668923.40' }] }] }, { DSPCLAMT: [{ DSPCLAMTA: [{ '#text': '15668923.40' }] }] }] },
+  ] }] });
+  assert.equal(month.rows.length, 1);
+  assert.equal(month.rows[0]?.DSPPERIOD, 'August');
+  assert.equal(month.rows[0]?.['DSPACCINFO / DSPCRAMT / DSPCRAMTA'], '15668923.40');
+});

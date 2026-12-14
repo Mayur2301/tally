@@ -26,12 +26,21 @@ const collections = {
   Ledger: ['Name', 'Parent', 'OpeningBalance', 'ClosingBalance'],
 } as const;
 
-// FETCH * on large masters returns about 190 tags per record (75 MiB for 4,586 ledgers), which exceeds the 16 MiB
-// response cap and the cloud upload cap. These explicit lists keep the identifying, balance and tax fields.
+// FETCH * on large masters returns about 190 tags per record (75 MiB for 4,586 ledgers), which exceeds the response
+// cap and the cloud upload cap. These explicit lists keep the identifying, balance and tax fields.
 const masterFetch: Partial<Record<SourceCollection, string>> = {
   ledgers: 'Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, CreditLimit, PartyGSTIN',
   'stock-items': 'Name, Parent, GUID, AlterID, BaseUnits, OpeningBalance, OpeningValue, ClosingBalance, ClosingValue',
 };
+
+// What the customer view and its exports show: identity, balances, credit terms, tax numbers, contacts and addresses.
+const customerFetch = 'Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, CreditLimit, BillCreditPeriod, ' +
+  'IsBillWiseOn, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, LedgerContact, LedgerPhone, LedgerMobile, Email, EmailCC, ' +
+  'MailingName, Address, PriorStateName, LedStateName, CountryOfResidence, PinCode, LedMailingDetails.*, ' +
+  'LedGSTRegDetails.*, ContactDetails.*';
+
+// A UTF-16 reply takes two bytes for most characters, so this is about 16 million characters.
+const maxResponseMiB = 32;
 
 // Voucher header and accounting lines: the fields receipt exports, dataset filters and voucher inspection read.
 // On a company with 6,888 vouchers a busy day (69 vouchers) returned 1.2 seconds and 2.7 MiB.
@@ -333,9 +342,11 @@ export class TallyClient {
   }
 
   private async send(body: string): Promise<string> {
+    // Tally's UTF-8 replies replace en dashes, curly quotes and other characters with "?" and can carry single bytes
+    // that are not UTF-8, such as a non-breaking space. Asked in UTF-16, its own encoding, it replies with the exact text.
     const response = await fetch(this.endpoint, {
-      method: 'POST', headers: { 'Content-Type': 'text/xml; charset=utf-8' },
-      body, redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs),
+      method: 'POST', headers: { 'Content-Type': 'text/xml; charset=utf-16' },
+      body: Buffer.from(body, 'utf16le'), redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!response.ok || !response.body) {
       await response.body?.cancel();
@@ -349,7 +360,9 @@ export class TallyClient {
         const { done, value } = await reader.read();
         if (done) break;
         length += value.byteLength;
-        if (length > 16 * 1024 * 1024) throw new Error('Tally response exceeds 16 MiB. Use a shorter period.');
+        if (length > maxResponseMiB * 1024 * 1024) {
+          throw new Error(`Tally response exceeds ${maxResponseMiB} MiB. Use a shorter period.`);
+        }
         chunks.push(value);
       }
     } finally {
@@ -514,11 +527,11 @@ export class TallyClient {
     const selection = await this.companySelection(name);
     if (dataset === 'customer-ledgers') {
       const id = 'Tally SaaS Customer Ledgers';
+      // Every ledger under Sundry Debtors, including those in groups the company created below it.
       const tdl = '<TDL><TDLMESSAGE>' +
-        `<COLLECTION NAME="${id}"><TYPE>Ledger</TYPE><FETCH>*</FETCH><FILTER>IsCustomerLedger</FILTER></COLLECTION>` +
-        '<SYSTEM TYPE="Formulae" NAME="IsCustomerLedger">$Parent = "Sundry Debtors"</SYSTEM></TDLMESSAGE></TDL>';
-      const data = responseRecords(await this.send(envelope('Collection', id, selection, tdl)), 'LEDGER')
-        .filter((row) => value(row.PARENT).toLowerCase() === 'sundry debtors');
+        `<COLLECTION NAME="${id}"><TYPE>Ledger</TYPE><CHILDOF>$$GroupSundryDebtors</CHILDOF><BELONGSTO>Yes</BELONGSTO>` +
+        `<FETCH>${customerFetch}</FETCH></COLLECTION></TDLMESSAGE></TDL>`;
+      const data = responseRecords(await this.send(envelope('Collection', id, selection, tdl)), 'LEDGER');
       return { company: name, dataset, data, accounting_status: 'unreconciled' };
     }
     if (Object.hasOwn(collectionForDataset, dataset)) {
@@ -551,6 +564,11 @@ export class TallyClient {
       const report = dataset as keyof typeof nativeReportForDataset;
       // A native report cannot be narrowed by a filter. When Tally would ignore the dates, a register is answered from
       // vouchers read day by day, and any other report is refused rather than reported silently for a different period.
+      // Tally's Receipt Vouchers report is a voucher list in several hundred display tags, so the vouchers themselves
+      // are read for any dates.
+      if (report === 'receipt-register') {
+        return this.voucherRegister(name, selection, report, period, registerVoucherTypes[report]!, 'receipt-vouchers');
+      }
       if (!(await this.acceptsPeriod(selection, period))) {
         const kind = registerVoucherTypes[report];
         if (kind) return this.voucherRegister(name, selection, report, period, kind, 'register-vouchers');
@@ -584,7 +602,11 @@ export class TallyClient {
     if (dataset !== 'vouchers' && !Object.hasOwn(voucherTypeForDataset, dataset) &&
         !projectionDatasets.some((item) => item === dataset)) throw new RefusedRequest('Unsupported dataset');
     const selectedLedger = dataset === 'bank-transactions' || dataset === 'gst-transactions' ? companyName.parse(ledger) : undefined;
-    const type = voucherType ? companyName.parse(voucherType) : voucherTypeForDataset[dataset as keyof typeof voucherTypeForDataset];
+    const kind = voucherTypeForDataset[dataset as keyof typeof voucherTypeForDataset];
+    // A dataset covers its standard voucher type and every type the company created under it, such as "Voucher Payment"
+    // under Payment, as Tally's registers do. A voucher type named in the request is matched on its own.
+    const types = voucherType ? new Set([companyName.parse(voucherType).toLowerCase()])
+      : kind ? orderVoucherTypes(kind, (await this.sourceSnapshot(name, 'voucher-types')).records) : undefined;
     // Read day by day rather than through the native Day Book, which exports every field (about 126 KB per voucher) for
     // the whole period in one response and ignores the dates in Educational mode.
     const rows = await this.vouchersForPeriod(selection, period, inventoryDatasets.has(dataset), true);
@@ -592,7 +614,7 @@ export class TallyClient {
     for (const row of rows) {
       const date = isoDate(row.DATE);
       if (date < period.from || date > period.to) throw new Error('Tally returned a voucher outside the selected period');
-      if (type && type !== required(row.VOUCHERTYPENAME ?? row['@_VCHTYPE'], 'voucher type')) continue;
+      if (types && !types.has(required(row.VOUCHERTYPENAME ?? row['@_VCHTYPE'], 'voucher type').toLowerCase())) continue;
       if (!matchVoucherProjection(row, dataset, selectedLedger)) continue;
       const guid = required(row.GUID, 'voucher GUID');
       const existing = seen.get(guid);

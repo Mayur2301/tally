@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { TallyClient } from '../packages/tally-engine/src/index.ts';
 import { archiveSource } from '../packages/tally-engine/src/archive.ts';
 import { archiveBatches, archiveRecords, compareArchiveBatches } from '../packages/tally-engine/src/archive-reader.ts';
-import { fixture, periodResponse, requestedDay, requestedPeriod, voucherCollection } from './mock-tally.ts';
+import { fixture, periodResponse, requestText, requestedDay, requestedPeriod, voucherCollection } from './mock-tally.ts';
 
 const range = { from: '2026-04-01', to: '2026-04-02' };
 const day = { from: '2026-04-01', to: '2026-04-01' };
@@ -26,7 +26,7 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
   const server = createServer(async (request, response) => {
     const chunks: Uint8Array[] = [];
     for await (const chunk of request) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString();
+    const body = requestText(chunks);
     if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
     if (body.includes('<ID>Tally Workspace Period</ID>')) return response.end(periodResponse(body));
     assert.match(body, /<TYPE>Voucher<\/TYPE><FETCH>Date,VoucherTypeName/u);
@@ -66,7 +66,7 @@ test('narrows a day that Educational mode ignores, and never sends a period Tall
   const server = createServer(async (request, response) => {
     const chunks: Uint8Array[] = [];
     for await (const chunk of request) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString();
+    const body = requestText(chunks);
     if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
     if (body.includes('<ID>Tally Workspace Period</ID>')) return response.end(periodResponse(body, accepts));
     voucherRequests.push(body);

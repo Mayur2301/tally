@@ -579,7 +579,9 @@ api.get('/jobs', async (c) => {
   return c.json({ data: rows?.map(({ parameters, ...job }) => ({
     ...job,
     dataset: parameters?.dataset ?? null,
-    ...(parameters?.dataset === 'source-snapshot' && { collection: parameters.collection, period: parameters.period ?? null }),
+    // The dates asked for, so two requests for the same report can be told apart.
+    period: parameters?.period ?? null,
+    ...(parameters?.dataset === 'source-snapshot' && { collection: parameters.collection }),
     output_format: parameters?.dataset ? 'json' : parameters?.format ?? 'xlsx',
   })) ?? [], pagination: page });
 });

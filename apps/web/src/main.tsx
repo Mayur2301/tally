@@ -403,9 +403,10 @@ function Dashboard({ session }: { session: Session }) {
     counts.set(job.status, (counts.get(job.status) ?? 0) + 1), new Map<string, number>()),
   ([status, count]) => ({ status, count }));
   const history = <Panel title={page === 'inventory' ? 'Stock and order requests' : page === 'reports' ? 'Report requests' : 'Export history'}>
-    {jobs.isLoading ? <p>Loading exports...</p> : visibleJobs?.length ? <div className="table-scroll"><table><thead><tr><th>Company</th><th>Report or dataset</th><th>Requested</th><th>Status</th><th>Action</th></tr></thead>
+    {jobs.isLoading ? <p>Loading exports...</p> : visibleJobs?.length ? <div className="table-scroll"><table><thead><tr><th>Company</th><th>Report or dataset</th><th>Dates</th><th>Requested</th><th>Status</th><th>Action</th></tr></thead>
       <tbody>{visibleJobs.map((job) => <tr key={job.id}><td>{companyLabel(job.company_id)}</td>
       <td>{jobLabel(job)}</td>
+      <td>{job.period ? `${job.period.from} to ${job.period.to}` : '—'}</td>
       <td>{formatDate(job.created_at)}</td><td><Status status={job.status} /></td>
       <td>{job.status === 'completed' ? <div className="inline">
         {job.output_format === 'xlsx' && <button className="text-button" onClick={() => viewWorkbook(job)}>View synced data</button>}

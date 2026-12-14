@@ -7,6 +7,11 @@ export function fixture(name: string): string {
   return readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 }
 
+/** The text of a request to Tally, which the engine sends in UTF-16. */
+export function requestText(chunks: Uint8Array[]) {
+  return Buffer.concat(chunks).toString('utf16le');
+}
+
 /** The period a request names, as Tally's YYYYMMDD strings. */
 export function requestedPeriod(body: string) {
   return {
@@ -38,6 +43,11 @@ export function voucherCollection(vouchers: string[]) {
     vouchers.join('') + '</COLLECTION></DATA></BODY></ENVELOPE>';
 }
 
+/** The company's voucher types, each with the type it was created under. */
+export function voucherTypeCollection(types: [name: string, parent: string][]) {
+  return voucherCollection(types.map(([name, parent]) => `<VOUCHERTYPE NAME="${name}"><PARENT>${parent}</PARENT></VOUCHERTYPE>`));
+}
+
 /** The synthetic fixture's vouchers dated `day`. */
 export function fixtureVouchers(day: string) {
   return [...fixture('daybook.xml').matchAll(/<VOUCHER[ >][\s\S]*?<\/VOUCHER>/gu)]
@@ -46,28 +56,31 @@ export function fixtureVouchers(day: string) {
 
 export function mockTally() {
   return createServer(async (request, response) => {
-    request.setEncoding('utf8');
-    let body = '';
+    const chunks: Buffer[] = [];
+    let length = 0;
     for await (const chunk of request) {
-      body += chunk;
-      if (body.length > 16_384) {
+      chunks.push(chunk);
+      length += chunk.length;
+      if (length > 32_768) {
         response.writeHead(413).end();
         return;
       }
     }
+    const body = requestText(chunks);
     const company = body.includes('<ID>Tally SaaS Company</ID>');
     const ledgers = body.includes('<ID>Tally SaaS Ledger</ID>');
     const period = body.includes('<ID>Tally Workspace Period</ID>');
     const day = body.includes('<ID>Tally Workspace Vouchers</ID>') ? requestedDay(body) : undefined;
+    const types = body.includes('<TYPE>VoucherType</TYPE>');
     const selected = body.includes('<SVCURRENTCOMPANY TYPE="String">Synthetic &amp; Co</SVCURRENTCOMPANY>');
     if (request.method !== 'POST' || !body.includes('<TALLYREQUEST>Export</TALLYREQUEST>') ||
-        !(company || (selected && (ledgers || period || day)))) {
+        !(company || (selected && (ledgers || period || types || day)))) {
       response.writeHead(400).end();
       return;
     }
     response.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8' });
     response.end(company ? fixture('companies.xml') : ledgers ? fixture('ledgers.xml')
-      : period ? periodResponse(body) : voucherCollection(fixtureVouchers(day!)));
+      : period ? periodResponse(body) : types ? voucherTypeCollection([]) : voucherCollection(fixtureVouchers(day!)));
   });
 }
 

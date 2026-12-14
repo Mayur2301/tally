@@ -6,7 +6,7 @@ import { compareStockRegister, inventoryEvidence } from '../packages/tally-engin
 import { TallyClient } from '../packages/tally-engine/src/index.ts';
 import { reportTable } from '../apps/web/src/report-table.ts';
 import { customerLedgerExport } from '../apps/web/src/customer-ledger-export.ts';
-import { fixture, periodResponse } from './mock-tally.ts';
+import { fixture, periodResponse, requestText } from './mock-tally.ts';
 
 function voucher(type: string, number: string, party = 'Customer', flags = {}) {
   return {
@@ -64,7 +64,7 @@ test('stock and order reports fetch scoped Tally XML and export populated rows',
   const server = createServer(async (request, response) => {
     const chunks: Uint8Array[] = [];
     for await (const chunk of request) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString();
+    const body = requestText(chunks);
     if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
     assert.match(body, /<SVCURRENTCOMPANY TYPE="String">Synthetic &amp; Co<\/SVCURRENTCOMPANY>/u);
     if (body.includes('<ID>Tally Workspace Period</ID>')) return response.end(periodResponse(body));

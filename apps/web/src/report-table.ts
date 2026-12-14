@@ -41,7 +41,9 @@ function nativeRows(tree: unknown[]): Row[] {
     ? Object.entries(node).filter(([tag]) => !['HEADER', 'BODY', '#text', ':@'].includes(tag)) : []);
   const first = entries[0]?.[0];
   if (!first) return [];
-  const grouped = entries.filter(([tag]) => tag === first).length > 1;
+  // The first tag starts each row when it repeats. A report with a single row has every tag once, such as one month of a
+  // register (a period followed by its amounts), and is one row rather than one per tag.
+  const grouped = entries.filter(([tag]) => tag === first).length > 1 || new Set(entries.map(([tag]) => tag)).size === entries.length;
   const rows: Row[] = [];
   let row: Row = Object.create(null);
   for (const [tag, value] of entries) {

@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { RefusedRequest, TallyClient, compactRecord } from '../packages/tally-engine/src/index.ts';
 import { reportTable } from '../apps/web/src/report-table.ts';
-import { fixture, periodResponse, requestedDay, requestedPeriod, voucherCollection } from './mock-tally.ts';
+import { fixture, periodResponse, requestText, requestedDay, requestedPeriod, voucherCollection, voucherTypeCollection } from './mock-tally.ts';
 
 const company = 'Synthetic & Co';
 // TallyPrime in Educational mode applies only the 1st, 2nd and 31st of a month as a report date.
@@ -25,7 +25,7 @@ async function tally(context: { after: (callback: () => void) => void }, answer:
   const server = createServer(async (request, response) => {
     const chunks: Uint8Array[] = [];
     for await (const chunk of request) chunks.push(chunk);
-    const body = Buffer.concat(chunks).toString();
+    const body = requestText(chunks);
     requests.push(body);
     if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
     response.end(answer(body) ?? '<ENVELOPE></ENVELOPE>');
@@ -61,6 +61,7 @@ test('compaction keeps populated values and attributes and drops empty tags and 
 test('dataset rows are compacted while source snapshots keep every parsed field', async (context) => {
   const { client } = await tally(context, (body) => {
     if (body.includes('<ID>Tally Workspace Period</ID>')) return periodResponse(body);
+    if (body.includes('<TYPE>VoucherType</TYPE>')) return voucherTypeCollection([]);
     if (body.includes('<ID>Tally Workspace Vouchers</ID>')) {
       return voucherCollection(requestedDay(body) === '20260901' ? [voucher('20260901', 'Sales', '1')] : []);
     }
@@ -76,6 +77,30 @@ test('dataset rows are compacted while source snapshots keep every parsed field'
   assert.equal(reportTable(sales).rows[0]?.VOUCHERNUMBER, '1');
   const snapshot = await client.sourceSnapshot(company, 'vouchers', { from: '2026-09-01', to: '2026-09-01' });
   assert.ok('NARRATION' in snapshot.records[0]!, 'a source snapshot keeps the record as Tally sent it');
+});
+
+test('a voucher dataset includes the voucher types the company created under the standard type', async (context) => {
+  const { client } = await tally(context, (body) => {
+    if (body.includes('<ID>Tally Workspace Period</ID>')) return periodResponse(body);
+    if (body.includes('<TYPE>VoucherType</TYPE>')) {
+      return voucherTypeCollection([['Payment', 'Payment'], ['Voucher Payment', 'Payment'], ['Petty Cash', 'Voucher Payment'],
+        ['Sales Order', 'Sales Order'], ['Sales', 'Sales']]);
+    }
+    if (body.includes('<ID>Tally Workspace Vouchers</ID>')) {
+      return voucherCollection(requestedDay(body) !== '20260901' ? [] : [
+        voucher('20260901', 'Payment', '1'), voucher('20260901', 'Voucher Payment', '2'), voucher('20260901', 'Petty Cash', '3'),
+        voucher('20260901', 'Receipt', '4'), voucher('20260901', 'Sales', '5'), voucher('20260901', 'Sales Order', '6'),
+      ]);
+    }
+    return undefined;
+  });
+  const range = { from: '2026-09-01', to: '2026-09-01' };
+  const numbers = async (dataset: 'payments' | 'sales' | 'vouchers', type?: string) =>
+    ((await client.dataset(company, dataset, range, type)).data as Record<string, unknown>[]).map((row) => row.VOUCHERNUMBER);
+  assert.deepEqual(await numbers('payments'), ['1', '2', '3'], 'types created under Payment, at any depth');
+  assert.deepEqual(await numbers('sales'), ['5'], 'Sales Order is its own standard type');
+  assert.deepEqual(await numbers('payments', 'Voucher Payment'), ['2'], 'a named type is matched on its own');
+  assert.equal((await numbers('vouchers')).length, 6, 'the Day Book keeps every type');
 });
 
 test('a voucher range is snapshotted one day at a time, each day with its own hash', async (context) => {

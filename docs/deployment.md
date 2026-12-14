@@ -33,11 +33,13 @@ Use a GitHub release tag matching the desktop app version. The release workflow 
 
 ### Signed-in download on the pilot
 
-Build the installer with `TALLY_CONNECTOR_DEFAULT_API=https://tally-workspace-pilot.pages.dev` in the environment. Build the web workspace with `VITE_API_ORIGIN` set to the same origin and `VITE_PILOT_MODE=true` and `VITE_WORKSPACE_CONNECTOR_DOWNLOAD=true`. After the web build, run `node apps/web/package-connector.mjs` with the path to the newly built installer. Deploy Pages from the web workspace so Wrangler picks up its Worker service binding and download function.
+Build the installer with `TALLY_CONNECTOR_DEFAULT_API=https://tally-workspace-pilot.pages.dev` in the environment. Build the web workspace with `VITE_API_ORIGIN` set to the same origin, `VITE_PILOT_MODE=false` and `VITE_WORKSPACE_CONNECTOR_DOWNLOAD=true`. After the web build, run `node apps/web/package-connector.mjs` with the path to the newly built installer. Deploy Pages from the web workspace so Wrangler picks up its Worker service binding and download function.
 
-The pilot shows **Download connector** inside the dashboard. The download requires a signed-in organisation member approved for the pilot. Each installer part stays behind the Pages function and the browser receives one executable. Sign the installer before distributing it beyond the pilot.
+The pilot shows **Download connector** inside the dashboard. The download requires a signed-in organisation member. Each installer part stays behind the Pages function and the browser receives one executable. Sign the installer before distributing it beyond the pilot.
 
 ### Public registration on the hosted workspace
+
+The hosted pilot has been open to public registration since 14 December 2026: the Worker has `PUBLIC_REGISTRATION=true` and Pages is built with `VITE_PILOT_MODE=false`. To limit it to approved accounts again, deploy the Worker with `--keep-vars --var PUBLIC_REGISTRATION:false` and build Pages with `VITE_PILOT_MODE=true`.
 
 Build Pages with `VITE_PILOT_MODE=false` and deploy the Worker with `--keep-vars --var PUBLIC_REGISTRATION:true` to enable self-service registration. Keep `VITE_WORKSPACE_CONNECTOR_DOWNLOAD=true` for downloads by signed-in workspace members. The hosted Supabase project has email confirmation disabled for immediate registration and password sign-in. Its Auth Site URL and allowed confirmation redirect point to the live Pages origin. These Supabase Auth settings are managed in the hosted project.
 
