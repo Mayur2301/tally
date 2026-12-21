@@ -527,7 +527,7 @@ export class TallyClient {
     const type = sourceCollections[collection];
     const id = 'Tally Workspace Push Read-back';
     const tdl = '<TDL><TDLMESSAGE>' +
-      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>Name,GUID,MasterID</FETCH><FILTER>WorkspacePushReadback</FILTER></COLLECTION>` +
+      `<COLLECTION NAME="${id}" ISINITIALIZE="Yes"><TYPE>${type}</TYPE><FETCH>Name,GUID,MasterID</FETCH><FILTER>WorkspacePushReadback</FILTER></COLLECTION>` +
       `<SYSTEM TYPE="Formulae" NAME="WorkspacePushReadback">$Name = "${escapeXml(name)}"</SYSTEM>` +
       '</TDLMESSAGE></TDL>';
     const [record] = responseRecords(await this.send(envelope('Collection', id, selection, tdl)), type.toUpperCase());
