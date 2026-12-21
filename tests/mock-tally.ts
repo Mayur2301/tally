@@ -54,6 +54,33 @@ export function fixtureVouchers(day: string) {
     .map(([voucher]) => voucher).filter((voucher) => voucher.includes(`<DATE>${day}</DATE>`));
 }
 
+/** A synthetic import reply: as many created or altered records as TALLYMESSAGE elements were sent. */
+export function importResult(body: string) {
+  const messages = [...body.matchAll(/<TALLYMESSAGE[\s\S]*?ACTION="(Create|Alter)"/gu)];
+  const created = messages.filter(([, action]) => action === 'Create').length;
+  const altered = messages.length - created;
+  return '<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY><DATA><IMPORTRESULT>' +
+    `<CREATED>${created}</CREATED><ALTERED>${altered}</ALTERED><ERRORS>0</ERRORS></IMPORTRESULT></DATA></BODY></ENVELOPE>`;
+}
+
+let nextMasterId = 1;
+const masterGuids = new Map<string, { guid: string; masterId: string }>();
+
+/** A synthetic read-back reply for the master this connector just pushed, keyed by the name the read-back filters on. */
+export function pushReadback(body: string) {
+  const [, tag] = body.match(/<COLLECTION NAME="Tally Workspace Push Read-back"><TYPE>(\w+)<\/TYPE>/u) ?? [];
+  const [, name] = body.match(/\$Name = "([^"]*)"/u) ?? [];
+  if (!tag || !name) return undefined;
+  let identity = masterGuids.get(name);
+  if (!identity) {
+    identity = { guid: `mock-guid-${name}`, masterId: String(nextMasterId++) };
+    masterGuids.set(name, identity);
+  }
+  return '<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>' +
+    `<${tag.toUpperCase()}><NAME>${name}</NAME><GUID>${identity.guid}</GUID><MASTERID>${identity.masterId}</MASTERID></${tag.toUpperCase()}>` +
+    '</COLLECTION></DATA></BODY></ENVELOPE>';
+}
+
 export function mockTally() {
   return createServer(async (request, response) => {
     const chunks: Buffer[] = [];
@@ -72,14 +99,17 @@ export function mockTally() {
     const period = body.includes('<ID>Tally Workspace Period</ID>');
     const day = body.includes('<ID>Tally Workspace Vouchers</ID>') ? requestedDay(body) : undefined;
     const types = body.includes('<TYPE>VoucherType</TYPE>');
+    const importing = body.includes('<TALLYREQUEST>Import Data</TALLYREQUEST>');
+    const readback = importing ? undefined : pushReadback(body);
     const selected = body.includes('<SVCURRENTCOMPANY TYPE="String">Synthetic &amp; Co</SVCURRENTCOMPANY>');
-    if (request.method !== 'POST' || !body.includes('<TALLYREQUEST>Export</TALLYREQUEST>') ||
-        !(company || (selected && (ledgers || period || types || day)))) {
+    if (request.method !== 'POST' || !(importing || body.includes('<TALLYREQUEST>Export</TALLYREQUEST>')) ||
+        !(importing || readback || company || (selected && (ledgers || period || types || day)))) {
       response.writeHead(400).end();
       return;
     }
     response.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8' });
-    response.end(company ? fixture('companies.xml') : ledgers ? fixture('ledgers.xml')
+    response.end(importing ? importResult(body) : readback ? readback
+      : company ? fixture('companies.xml') : ledgers ? fixture('ledgers.xml')
       : period ? periodResponse(body) : types ? voucherTypeCollection([]) : voucherCollection(fixtureVouchers(day!)));
   });
 }

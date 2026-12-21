@@ -1,8 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { TallyClient } from '../../../packages/tally-engine/src/index.ts';
+import type { PushTask } from '../../../packages/tally-engine/src/push.ts';
 import { writeWorkbook } from '../../../packages/report-engine/src/index.ts';
 import { sourceCollections, type SourceCollection } from '../../../packages/types/src/index.ts';
+import { pushRecordSchema } from '../../../packages/validation/src/index.ts';
 
 async function main() {
   const { positionals, values } = parseArgs({
@@ -24,6 +26,7 @@ async function main() {
       limit: { type: 'string', default: '50' },
       search: { type: 'string' },
       refresh: { type: 'boolean' },
+      records: { type: 'string' },
       help: { type: 'boolean' },
     },
   });
@@ -38,6 +41,7 @@ async function main() {
       'archive-batches --output FILE.sqlite [--company NAME] [--collection COLLECTION] [--after ID] [--limit N]\n' +
       'archive-records --output FILE.sqlite --snapshot ID [--after ORDINAL] [--limit N] [--search TEXT]\n' +
       'archive-compare --output FILE.sqlite --before SNAPSHOT_ID --after SNAPSHOT_ID\n' +
+      'push --company NAME --records FILE.json [--host HOST] [--port PORT]\n' +
       'Collections: ' + Object.keys(sourceCollections).join(', '));
     return;
   }
@@ -77,6 +81,15 @@ async function main() {
       batchDays: Number(values['batch-days']), refresh: values.refresh ?? false,
     });
     console.log(JSON.stringify({ ...totals, accountingStatus: 'unreconciled' }));
+    return;
+  }
+  if (positionals.length === 1 && command === 'push') {
+    if (!values.company || !values.records) throw new Error('Run npm run tally -- --help for push usage');
+    const parsed = JSON.parse(await readFile(values.records, 'utf8'));
+    const records = Array.isArray(parsed) ? parsed.map((record) => pushRecordSchema.parse(record)) : [];
+    if (records.length === 0) throw new Error('The records file must contain a JSON array of at least one record');
+    const tasks: PushTask[] = records;
+    console.log(JSON.stringify(await tally.pushRecords(values.company, tasks), null, 2));
     return;
   }
   if (positionals.length !== 1 || command !== 'export' || !values.company ||

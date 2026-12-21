@@ -71,7 +71,7 @@ const inventoryReports = [
   ['delivery-note-register', 'Delivery Note Register'], ['receipt-note-register', 'Receipt Note Register'],
 ] as const;
 type Organisation = { role: string; organisations: { id: string; name: string } };
-type Company = { id: string; name: string; device_id: string };
+type Company = { id: string; name: string; device_id: string; write_enabled?: boolean };
 type Job = { id: string; company_id: string; status: string; created_at: string; attempts: number; output_format?: string; dataset?: string;
   collection?: import('../../../packages/types/src/index.ts').SourceCollection; period?: { from: string; to: string } | null };
 const maxSnapshotDays = 31;
@@ -511,11 +511,19 @@ function Dashboard({ session }: { session: Session }) {
             })}>Revoke</button>}</li>)}</ul> : <p>No devices paired.</p>}
       </Panel>}
       {selected && page === 'companies' && <Panel title="Authorised companies">
+        {isOwner && <p className="section-intro">Pushed changes from a third-party integration are applied only to a company you mark below. Leave this off unless you have an integration ready to use it.</p>}
         {companies.isLoading ? <p>Loading companies...</p> : companies.data?.data.length ? <div className="table-scroll">
-          <table><thead><tr><th scope="col">Company</th><th scope="col">Company ID</th><th scope="col">Connector ID</th></tr></thead>
+          <table><thead><tr><th scope="col">Company</th><th scope="col">Company ID</th><th scope="col">Connector ID</th>{isOwner && <th scope="col">Pushed changes</th>}</tr></thead>
             <tbody>{companies.data.data.filter((company) => searchMatch(company.name))
               .sort((first, second) => first.name.localeCompare(second.name))
-              .map((company) => <tr key={company.id}><td>{company.name}</td><td>{company.id}</td><td>{company.device_id}</td></tr>)}</tbody>
+              .map((company) => <tr key={company.id}><td>{company.name}</td><td>{company.id}</td><td>{company.device_id}</td>
+                {isOwner && <td><button className="secondary" disabled={busy} onClick={() => void run(async () => {
+                  await api(session, `/companies/${company.id}/write-access${orgQuery}`, {
+                    method: 'POST', body: JSON.stringify({ enabled: !company.write_enabled }),
+                  });
+                  await companies.refetch();
+                })}>{company.write_enabled ? 'Allowed — turn off' : 'Not allowed — turn on'}</button></td>}
+              </tr>)}</tbody>
           </table>
         </div> :
           <p>Open a company in TallyPrime and authorise it in the paired connector.</p>}
@@ -771,7 +779,7 @@ function Dashboard({ session }: { session: Session }) {
           }) });
           setIssued(result.key); setNotice('Copy this key now. It is displayed once.'); await keys.refetch();
         })}><div className="inline"><input name="label" required maxLength={120} placeholder="Key label" aria-label="Key label" /><button className="primary" disabled={busy}>Create key</button></div>
-          <div className="scopes">{['companies:read','exports:read','exports:write'].map((scope, index) => <label key={scope}><input type="checkbox" value={scope} name="scope" defaultChecked={index === 0} />{scope}</label>)}</div>
+          <div className="scopes">{['companies:read','exports:read','exports:write','push:write'].map((scope, index) => <label key={scope}><input type="checkbox" value={scope} name="scope" defaultChecked={index === 0} />{scope}</label>)}</div>
         </form>
         {keys.data?.data.length ? <ul className="records">{keys.data.data.filter((key) => searchMatch(key.label)).map((key) => <li key={key.id}><KeyRound size={18} />
           <div><strong>{key.label}</strong><p>{key.scopes.join(', ')} · {formatDate(key.expires_at)}</p></div>

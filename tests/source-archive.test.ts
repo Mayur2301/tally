@@ -29,10 +29,9 @@ test('captures date-scoped source XML and preserves nested entries and decimal t
     const body = requestText(chunks);
     if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
     if (body.includes('<ID>Tally Workspace Period</ID>')) return response.end(periodResponse(body));
-    assert.match(body, /<TYPE>Voucher<\/TYPE><FETCH>Date,VoucherTypeName/u);
+    assert.match(body, /<TYPE>Voucher<\/TYPE><FETCH>\*,AllLedgerEntries\.\*/u);
     assert.match(body, /AllLedgerEntries\.BillAllocations\.\*/u);
     assert.match(body, /AllLedgerEntries\.BankAllocations\.\*/u);
-    assert.match(body, /IsCancelled,IsOptional/u);
     // Stock lines are requested only on demand: they roughly double the size of a day.
     assert.equal(/AllInventoryEntries/u.test(body), wantInventory);
     // The day is enforced inside Tally, and the period sent is the day itself when Tally accepts it.

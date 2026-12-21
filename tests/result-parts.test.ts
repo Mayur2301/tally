@@ -44,8 +44,8 @@ function backend(t: { after: (callback: () => void) => void }, parameters: Recor
         state.failed.push(url);
         return new Response(null, { status: 204 });
       }
-      return Response.json(url.searchParams.get('select') === 'parameters'
-        ? [{ parameters: state.parameters }] : [{ tally_companies: { name: 'Synthetic & Co' } }]);
+      return Response.json(url.searchParams.get('select')?.includes('parameters')
+        ? [{ company_id: org, parameters: state.parameters }] : [{ tally_companies: { name: 'Synthetic & Co' } }]);
     }
     if (url.pathname.endsWith('/update_tally_job')) {
       const action = JSON.parse(String(init?.body));

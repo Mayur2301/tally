@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { additionalNativeReports, datasets, sourceCollections, voucherDetailReports, type SourceCollection } from '../../../packages/types/src/index.ts';
 import { maxParts, partFileName, partsFormat, uploadLimitBytes } from '../../../packages/types/src/parts.ts';
 import { openapi } from './openapi.ts';
-import { companyName, periodSchema, reportSchema } from '../../../packages/validation/src/index.ts';
+import { companyName, periodSchema, pushJobSchema, reportSchema } from '../../../packages/validation/src/index.ts';
 
 type Env = { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string; WEB_ORIGIN: string; PILOT_ALLOWED_USER_IDS?: string; PUBLIC_REGISTRATION?: string };
 
@@ -21,7 +21,7 @@ const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 const api = app.basePath('/api/v1');
 const identifier = z.uuid();
 const label = z.string().trim().min(1).max(120);
-const scopes = z.array(z.enum(['companies:read', 'exports:write', 'exports:read'])).min(1).max(3);
+const scopes = z.array(z.enum(['companies:read', 'exports:write', 'exports:read', 'push:write'])).min(1).max(4);
 const formats = { xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', csv: 'text/csv', json: 'application/json' } as const;
 const formatSchema = z.enum(['xlsx','csv','json']);
 const sourceCollection = z.custom<SourceCollection>((value) => typeof value === 'string' && Object.hasOwn(sourceCollections, value));
@@ -398,9 +398,9 @@ api.post('/connector/jobs/:id/result', async (c) => {
   const id = identifier.parse(c.req.param('id'));
   const lease = identifier.parse(c.req.header('X-Lease-Id'));
   const args = { p_device: actor.id, p_job: id, p_lease: lease };
-  const job = checked(await db.from('extraction_jobs').select('parameters').eq('id', id).eq('device_id', actor.id).maybeSingle());
+  const job = checked(await db.from('extraction_jobs').select('company_id,parameters').eq('id', id).eq('device_id', actor.id).maybeSingle());
   if (!job) fail(404, 'Job unavailable');
-  const format = formatSchema.parse(job.parameters.dataset ? 'json' : job.parameters.format ?? 'xlsx');
+  const format = formatSchema.parse(job.parameters.dataset || job.parameters.push ? 'json' : job.parameters.format ?? 'xlsx');
   const contentType = formats[format];
   const folder = `${actor.organisation}/${id}`;
   const path = `${folder}/${lease}.${format}`;
@@ -429,6 +429,22 @@ api.post('/connector/jobs/:id/result', async (c) => {
     await bucket.remove([path]);
     fail(409, 'Job lease unavailable');
   }
+  if (job.parameters.push) {
+    // Best-effort: a failure here only means a later push re-resolves this externalId from Tally's own duplicate
+    // detection (REMOTEID) instead of the cached identity, not that any data is lost or duplicated.
+    const collectionOf = new Map((job.parameters.push.records as { externalId: string; collection: string }[])
+      .map((record) => [record.externalId, record.collection]));
+    const outcomes = parseJson(data) as { externalId: string; outcome: string; guid?: string; masterId?: string }[];
+    for (const outcome of outcomes) {
+      if ((outcome.outcome === 'created' || outcome.outcome === 'altered') && outcome.guid) {
+        try {
+          await db.rpc('upsert_tally_identity', { p_org: actor.organisation, p_company: job.company_id,
+            p_collection: collectionOf.get(outcome.externalId), p_external_id: outcome.externalId,
+            p_guid: outcome.guid, p_master_id: outcome.masterId ?? null });
+        } catch { /* see comment above: a future push falls back to Tally's own REMOTEID duplicate detection */ }
+      }
+    }
+  }
   return c.body(null, 204);
 });
 
@@ -437,7 +453,7 @@ api.get('/companies', async (c) => {
   const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
   const role = await membership(db, actor, org, 'companies:read');
   const page = pagination.parse({ limit: c.req.query('limit'), offset: c.req.query('offset') });
-  let query = db.from('tally_companies').select('id,name,device_id,devices!inner(revoked_at)')
+  let query = db.from('tally_companies').select('id,name,device_id,write_enabled,devices!inner(revoked_at)')
     .eq('organisation_id', org).eq('enabled', true).is('devices.revoked_at', null);
   if (role === 'member') {
     const grants = checked(await db.from('company_permissions').select('company_id').eq('user_id', actor.id));
@@ -455,6 +471,18 @@ api.get('/companies/:id', async (c) => {
     .eq('organisation_id', org).eq('id', id).eq('enabled', true).maybeSingle());
   if (!row) fail(404, 'Company unavailable');
   return c.json({ data: row });
+});
+// Only the workspace owner can grant or revoke push access for a company, and only from the dashboard: a scoped
+// API key is refused here even with every scope, so a third-party integration can never turn this on for itself.
+api.post('/companies/:id/write-access', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  await membership(db, actor, org, undefined, true);
+  const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(await c.req.json());
+  const changed = checked(await db.from('tally_companies').update({ write_enabled: enabled })
+    .eq('id', identifier.parse(c.req.param('id'))).eq('organisation_id', org).eq('enabled', true).select('id'));
+  if (!changed?.length) fail(404, 'Company unavailable');
+  return c.body(null, 204);
 });
 async function queueExport(c: Context<{ Bindings: Env; Variables: Variables }>, custom: boolean, preview = false) {
   const { actor, db } = c.var;
@@ -541,6 +569,47 @@ api.post('/source-snapshots', async (c) => {
   return c.json({ job_id: id }, 202);
 });
 api.get('/outstanding', (c) => queueDataset(c, z.enum(['receivables','payables']).default('receivables').parse(c.req.query('kind'))));
+
+api.post('/push/jobs', async (c) => {
+  const { actor, db } = c.var;
+  const raw: unknown = await c.req.json();
+  const input = z.object({ organisation_id: identifier.optional(), company_id: identifier,
+    records: pushJobSchema.shape.records }).strict().parse(raw);
+  const org = identifier.parse(input.organisation_id ?? actor.organisation);
+  const key = z.string().min(8).max(128).parse(c.req.header('Idempotency-Key'));
+  await canAccessCompany(db, actor, org, input.company_id, 'push:write');
+  // The connector never decides create vs. alter itself: a known externalId is resolved to its Tally GUID here and
+  // sent as an alter, so a repeated push is idempotent even if the caller always asks for 'create'.
+  const identities = checked(await db.from('tally_record_identity').select('collection,external_id,tally_guid')
+    .eq('organisation_id', org).eq('company_id', input.company_id)
+    .in('external_id', input.records.map((record) => record.externalId))) ?? [];
+  const known = new Map(identities.map((row) => [`${row.collection}:${row.external_id}`, row.tally_guid]));
+  const tasks = input.records.map((record) => {
+    const guid = known.get(`${record.collection}:${record.externalId}`);
+    return guid ? { ...record, action: 'alter', guid } : record;
+  });
+  const id = checked(await db.rpc('queue_tally_push', {
+    p_org: org, p_company: input.company_id, p_actor: actor.id, p_key: key, p_records: tasks,
+  }));
+  const current = checked(await db.from('extraction_jobs').select('status').eq('id', id).eq('organisation_id', org).single());
+  return c.json({ success: true, job_id: id, status: current?.status }, 202);
+});
+async function getPushJob(db: Db, actor: Actor, org: string, id: string) {
+  await membership(db, actor, org, 'push:write');
+  const job = checked(await db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts')
+    .eq('id', id).eq('organisation_id', org).eq('operation', 'push-records').maybeSingle());
+  if (!job) fail(404, 'Job unavailable');
+  await canAccessCompany(db, actor, org, job.company_id, 'push:write');
+  return job;
+}
+api.get('/push/jobs/:id', async (c) => {
+  const { db, actor } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const job = await getPushJob(db, actor, org, identifier.parse(c.req.param('id')));
+  // The result is the per-record outcome array (created/altered/duplicate/exception/unknown), fetched the same way
+  // a completed export is: a short-lived signed link, never embedded in this response.
+  return c.json({ data: job, outcomes: job.status === 'completed' ? await signedExport(db, job.id) : null });
+});
 
 async function getJob(db: Db, actor: Actor, org: string, id: string) {
   await membership(db, actor, org, 'exports:read');

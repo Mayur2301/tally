@@ -17,6 +17,7 @@ jobs:
       VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
       VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
       VITE_CONNECTOR_DOWNLOAD_URL: ${{ vars.VITE_CONNECTOR_DOWNLOAD_URL }}
+      VITE_WORKSPACE_CONNECTOR_DOWNLOAD: 'true'
       VITE_PRIVACY_URL: ${{ vars.VITE_PRIVACY_URL }}
       VITE_TERMS_URL: ${{ vars.VITE_TERMS_URL }}
       WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
@@ -31,4 +32,4 @@ jobs:
       - run: npm test
       - run: npm run build -w @tally/web
       - run: npm exec -w @tally/api -- wrangler deploy --var "SUPABASE_URL:$VITE_SUPABASE_URL" --var "WEB_ORIGIN:$WEB_ORIGIN"
-      - run: npm exec -w @tally/api -- wrangler pages deploy ../web/dist --project-name "$PAGES_PROJECT"
+      - run: npm exec -w @tally/web -- wrangler pages deploy dist --project-name "$PAGES_PROJECT"

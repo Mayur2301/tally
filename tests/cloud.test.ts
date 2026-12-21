@@ -23,6 +23,7 @@ test('applies migration and exercises pairing, tenant bounds, quotas and lease f
   await db.exec(await readFile(new URL('../supabase/migrations/202612060005_admin_entitlements.sql', import.meta.url), 'utf8'));
   await db.exec(await readFile(new URL('../supabase/migrations/202612080001_device_source_health.sql', import.meta.url), 'utf8'));
   await db.exec(await readFile(new URL('../supabase/migrations/202612080002_cloud_source_snapshots.sql', import.meta.url), 'utf8'));
+  await db.exec(await readFile(new URL('../supabase/migrations/202612190001_push_records.sql', import.meta.url), 'utf8'));
   const scalar = async <T,>(sql: string, args: unknown[] = []) =>
     (await db.query<{ result: T }>(sql, args)).rows[0]?.result;
   assert.equal(await scalar("select public.consume_tally_rate('synthetic',1) result"), true);
@@ -80,6 +81,29 @@ test('applies migration and exercises pairing, tenant bounds, quotas and lease f
   assert.equal(rawClaim.company, 'A');
   assert.equal(await scalar(progress, [device, rawJob, rawClaim.lease_id, 'uploading', null]), true);
   assert.equal(await scalar(progress, [device, rawJob, rawClaim.lease_id, 'completed', `${org}/${rawJob}/${rawClaim.lease_id}.json`]), true);
+
+  const pushRecords = '[{"collection":"ledgers","externalId":"erp-1","action":"create","fields":{"name":"Acme"}}]';
+  const queuePush = 'select public.queue_tally_push($1,$2,$3,$4,$5) result';
+  await assert.rejects(scalar(queuePush, [org, company, user, 'push-key-1', pushRecords]), /not available to receive pushed changes/u);
+  await db.query('update public.tally_companies set write_enabled=true where id=$1', [company]);
+  const pushJob = await scalar<string>(queuePush, [org, company, user, 'push-key-1', pushRecords]);
+  assert.equal(await scalar(queuePush, [org, company, user, 'push-key-1', pushRecords]), pushJob);
+  const pushClaim = (await db.query<{ lease_id: string }>('select * from public.claim_tally_job($1,$2,true)', [device, pushJob])).rows[0];
+  assert.ok(pushClaim);
+  // Disabling write access after the job was queued still blocks it from being claimed again on retry.
+  await db.query('update public.tally_companies set write_enabled=false where id=$1', [company]);
+  await db.query('update public.extraction_jobs set lease_expires_at=now()-interval \'1 second\' where id=$1', [pushJob]);
+  assert.equal((await db.query('select * from public.claim_tally_job($1,$2,true)', [device, pushJob])).rows.length, 0);
+  await db.query('update public.tally_companies set write_enabled=true where id=$1', [company]);
+  const pushClaim2 = (await db.query<{ lease_id: string }>('select * from public.claim_tally_job($1,$2,true)', [device, pushJob])).rows[0];
+  assert.ok(pushClaim2);
+  assert.equal(await scalar(progress, [device, pushJob, pushClaim2.lease_id, 'uploading', null]), true);
+  assert.equal(await scalar(progress, [device, pushJob, pushClaim2.lease_id, 'completed', `${org}/${pushJob}/${pushClaim2.lease_id}.json`]), true);
+  await scalar('select public.upsert_tally_identity($1,$2,$3,$4,$5,$6) result', [org, company, 'ledgers', 'erp-1', 'guid-xyz', '42']);
+  assert.equal(await scalar('select tally_guid result from public.tally_record_identity where external_id=$1', ['erp-1']), 'guid-xyz');
+  await scalar('select public.upsert_tally_identity($1,$2,$3,$4,$5,$6) result', [org, company, 'ledgers', 'erp-1', 'guid-updated', '42']);
+  assert.equal(await scalar('select tally_guid result from public.tally_record_identity where external_id=$1', ['erp-1']), 'guid-updated');
+
   const invitee = crypto.randomUUID();
   await db.query('insert into auth.users values ($1)', [invitee]);
   await db.query("insert into public.team_invitations(secret_hash,organisation_id,company_ids,expires_at) values ('invite',$1,array[$2::uuid],now()+interval '1 hour')", [org, company]);
@@ -100,6 +124,8 @@ test('applies migration and exercises pairing, tenant bounds, quotas and lease f
   await assert.rejects(db.query('select * from public.extraction_jobs'), /permission denied/u);
   await assert.rejects(db.query("select public.pair_tally_device('second','Windows','credential-three')"), /permission denied/u);
   await assert.rejects(db.query('select * from public.claim_tally_job($1,$2,true)', [device, rawJob]), /permission denied/u);
+  await assert.rejects(db.query('select public.queue_tally_push($1,$2,$3,$4,$5)', [org, company, user, 'denied', pushRecords]), /permission denied/u);
+  await assert.rejects(db.query('select public.upsert_tally_identity($1,$2,$3,$4,$5,$6)', [org, company, 'ledgers', 'erp-1', 'guid', '1']), /permission denied/u);
 });
 
 test('Worker health and authentication routes respond with restricted CORS', async () => {
@@ -220,8 +246,8 @@ test('Worker rejects altered snapshot XML before writing to private storage', as
     if (url.pathname.endsWith('/export_files')) return Response.json([]);
     if (url.pathname.endsWith('/extraction_jobs')) {
       assert.equal(url.searchParams.get('device_id'), 'eq.' + device);
-      return Response.json(url.searchParams.get('select') === 'parameters'
-        ? [{ parameters: { dataset: 'source-snapshot', collection: 'ledgers' } }]
+      return Response.json(url.searchParams.get('select')?.includes('parameters')
+        ? [{ company_id: org, parameters: { dataset: 'source-snapshot', collection: 'ledgers' } }]
         : [{ tally_companies: { name: 'Example' } }]);
     }
     if (url.pathname.endsWith('/update_tally_job')) {
@@ -251,4 +277,49 @@ test('Worker rejects altered snapshot XML before writing to private storage', as
   assert.equal(accepted.status, 204, await accepted.text());
   assert.equal(uploads, 1);
   assert.equal(completions, 1);
+});
+
+test('Worker resolves a push record to an Alter once the identity map knows its GUID, and rejects the wrong scope', async (t) => {
+  const org = crypto.randomUUID();
+  const company = crypto.randomUUID();
+  const job = crypto.randomUUID();
+  let queuedRecords: unknown;
+  const digest = async (secret: string) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret))),
+    (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const scopedHash = await digest('tk_scoped');
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    assert.equal(url.origin, 'https://supabase.synthetic.example');
+    if (url.pathname.endsWith('/api_keys')) {
+      const scopes = url.searchParams.get('secret_hash') === 'eq.' + scopedHash ? ['push:write'] : ['exports:read'];
+      return Response.json([{ id: 'key-1', organisation_id: org, scopes }]);
+    }
+    if (url.pathname.endsWith('/subscriptions')) return Response.json([{ subscription_plans: { api_access: true } }]);
+    if (url.pathname.endsWith('/consume_tally_rate')) return Response.json(true);
+    if (url.pathname.endsWith('/tally_record_identity')) {
+      assert.equal(url.searchParams.get('organisation_id'), 'eq.' + org);
+      assert.equal(url.searchParams.get('company_id'), 'eq.' + company);
+      return Response.json([{ collection: 'ledgers', external_id: 'erp-1', tally_guid: 'guid-xyz' }]);
+    }
+    if (url.pathname.endsWith('/queue_tally_push')) {
+      queuedRecords = JSON.parse(String(init?.body)).p_records;
+      return Response.json(job);
+    }
+    if (url.pathname.endsWith('/extraction_jobs')) return Response.json({ status: 'pending' });
+    throw new Error('Unexpected synthetic request: ' + url.pathname);
+  };
+  const env = { WEB_ORIGIN: 'https://workspace.example', SUPABASE_URL: 'https://supabase.synthetic.example', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-key' };
+  const push = (scopeHeader: string) => worker.fetch(new Request('https://api.example/api/v1/push/jobs', {
+    method: 'POST', headers: { Authorization: 'Bearer tk_' + scopeHeader, 'Content-Type': 'application/json', 'Idempotency-Key': 'push-key-1' },
+    body: JSON.stringify({ company_id: company,
+      records: [{ collection: 'ledgers', externalId: 'erp-1', action: 'create', fields: { name: 'Acme' } }] }),
+  }), env);
+  assert.equal((await push('read-only')).status, 403);
+  const accepted = await push('scoped');
+  assert.deepEqual(await accepted.json(), { success: true, job_id: job, status: 'pending' });
+  assert.equal(accepted.status, 202);
+  // The caller asked for 'create', but the identity map already knows erp-1's GUID, so the connector is told to alter it.
+  assert.deepEqual(queuedRecords, [{ collection: 'ledgers', externalId: 'erp-1', action: 'alter', fields: { name: 'Acme' }, guid: 'guid-xyz' }]);
 });

@@ -112,3 +112,8 @@ export const sourceCollections = {
   vouchers: 'Voucher',
 } as const;
 export type SourceCollection = keyof typeof sourceCollections;
+
+// Collections the connector can push changes into, a subset of sourceCollections: every one is also readable, so a
+// pushed record can always be verified by reading it back the same way it would be exported.
+export const writableCollections = ['ledgers', 'groups', 'stock-items', 'stock-groups', 'cost-centres', 'vouchers'] as const;
+export type WritableCollection = (typeof writableCollections)[number];

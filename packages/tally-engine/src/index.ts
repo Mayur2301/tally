@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { additionalNativeReports, sourceCollections, type SourceCollection, type voucherDetailReports } from '../../types/src/index.ts';
 import { transactionLines, voucherSummary, type TransactionSection } from './inspection.ts';
 import { inventoryEvidence, orderVoucherTypes } from './inventory-review.ts';
+import { buildImportEnvelope, type PushTask } from './push.ts';
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -26,27 +27,35 @@ const collections = {
   Ledger: ['Name', 'Parent', 'OpeningBalance', 'ClosingBalance'],
 } as const;
 
-// FETCH * on large masters returns about 190 tags per record (75 MiB for 4,586 ledgers), which exceeds the response
-// cap and the cloud upload cap. These explicit lists keep the identifying, balance and tax fields.
-const masterFetch: Partial<Record<SourceCollection, string>> = {
-  ledgers: 'Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, CreditLimit, PartyGSTIN',
-  'stock-items': 'Name, Parent, GUID, AlterID, BaseUnits, OpeningBalance, OpeningValue, ClosingBalance, ClosingValue',
+// Every field is requested by default (FETCH *). On a large master this can be too big for one response (190 tags
+// per record measured at 75 MiB for 4,586 ledgers, over the response and upload caps) - ledgerFetchFallback below is
+// the narrower list a ledger collection automatically retries with only when the full fetch actually overflows.
+const masterFetch: Partial<Record<SourceCollection, string>> = {};
+const ledgerFetchFallback = 'Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, CreditLimit, PartyGSTIN, ' +
+  'BillCreditPeriod, IsBillWiseOn, GSTRegistrationType, IncomeTaxNumber, LedgerContact, LedgerPhone, LedgerMobile, ' +
+  'Email, EmailCC, PriorStateName, CountryOfResidence, LedMailingDetails.*, LedGSTRegDetails.*, ContactDetails.*';
+const stockItemFetchFallback = 'Name, Parent, GUID, AlterID, BaseUnits, OpeningBalance, OpeningValue, ClosingBalance, ClosingValue';
+const masterFetchFallback: Partial<Record<SourceCollection, string>> = {
+  ledgers: ledgerFetchFallback,
+  'stock-items': stockItemFetchFallback,
 };
 
-// What the customer view and its exports show: identity, balances, credit terms, tax numbers, contacts and addresses.
-const customerFetch = 'Name, Parent, GUID, AlterID, OpeningBalance, ClosingBalance, CreditLimit, BillCreditPeriod, ' +
-  'IsBillWiseOn, PartyGSTIN, GSTRegistrationType, IncomeTaxNumber, LedgerContact, LedgerPhone, LedgerMobile, Email, EmailCC, ' +
-  'MailingName, Address, PriorStateName, LedStateName, CountryOfResidence, PinCode, LedMailingDetails.*, ' +
-  'LedGSTRegDetails.*, ContactDetails.*';
+function isResponseTooLarge(error: unknown) {
+  return error instanceof Error && /exceeds \d+ MiB/u.test(error.message);
+}
 
 // A UTF-16 reply takes two bytes for most characters, so this is about 16 million characters.
 const maxResponseMiB = 32;
 
-// Voucher header and accounting lines: the fields receipt exports, dataset filters and voucher inspection read.
-// On a company with 6,888 vouchers a busy day (69 vouchers) returned 1.2 seconds and 2.7 MiB.
+// Every voucher field is requested by default (FETCH *, plus the nested line collections a plain * does not expand).
+// voucherFetchFallback is the narrower, named-field list a day's request automatically retries with if the full
+// fetch for that day actually overflows the response cap.
 const voucherFetch = [
+  '*', 'AllLedgerEntries.*', 'AllLedgerEntries.BillAllocations.*', 'AllLedgerEntries.BankAllocations.*',
+];
+const voucherFetchFallback = [
   'Date', 'VoucherTypeName', 'VoucherNumber', 'GUID', 'MasterID', 'AlterID', 'PartyLedgerName', 'Narration',
-  'Reference', 'IsCancelled', 'IsOptional', 'IsInvoice',
+  'Reference', 'RemoteID', 'IsCancelled', 'IsOptional', 'IsInvoice',
   'AllLedgerEntries.*', 'AllLedgerEntries.BillAllocations.*', 'AllLedgerEntries.BankAllocations.*',
 ];
 // Stock lines roughly double the size, so they are requested only for datasets and reports that use them.
@@ -62,6 +71,16 @@ const maxVoucherDays = 92;
 
 // A multi-day voucher snapshot is uploaded one day per part, so it stays well inside the cloud part limit.
 const maxSnapshotDays = 31;
+
+/** What happened to one pushed record. `unknown` means Tally's outcome for it was never confirmed: resubmitting the
+ *  same externalId is safe (the identity map resolves it to an Alter if it was in fact already created). */
+export type PushOutcome = {
+  externalId: string;
+  outcome: 'created' | 'altered' | 'duplicate' | 'exception' | 'unknown';
+  guid?: string;
+  masterId?: string;
+  message?: string;
+};
 
 /** A request refused before Tally is asked, or one Tally cannot answer as asked. Retrying it fails the same way. */
 export class RefusedRequest extends Error {
@@ -135,6 +154,18 @@ function collectionRequest(kind: keyof typeof collections, company = '') {
     `<TDL><TDLMESSAGE><COLLECTION NAME="${id}" ISINITIALIZE="Yes"><TYPE>${kind}</TYPE>${methods}</COLLECTION></TDLMESSAGE></TDL>`);
 }
 
+// The narrow field list a bulk collection (below) automatically retries with only if its full-field fetch overflows.
+const bulkFetchFallback: Partial<Record<keyof typeof collections, string>> = {
+  Ledger: ledgerFetchFallback, StockItem: stockItemFetchFallback,
+  Group: 'Name, Parent', StockGroup: 'Name, Parent', CostCentre: 'Name, Parent',
+};
+
+function collectionFetchRequest(kind: keyof typeof collections, company: string, fetch: string) {
+  const id = `Tally SaaS ${kind}`;
+  return envelope('Collection', id, company,
+    `<TDL><TDLMESSAGE><COLLECTION NAME="${id}" ISINITIALIZE="Yes"><TYPE>${kind}</TYPE><FETCH>${fetch}</FETCH></COLLECTION></TDLMESSAGE></TDL>`);
+}
+
 type Xml = Record<string, unknown>;
 
 function object(value: unknown): Xml | undefined {
@@ -175,6 +206,27 @@ function decodeResponse(xml: string) {
   }
 
   return { envelope, body, status };
+}
+
+/**
+ * Tally's import reply for a batch: how many records it created or altered, and the text of any `LINEERROR` lines.
+ * Unlike `decodeResponse`, this never throws on a line error, because a push batch needs to tell which records
+ * succeeded from which failed rather than fail the whole request.
+ */
+function decodeImportResult(xml: string) {
+  if (/<!\s*(?:DOCTYPE|ENTITY)/iu.test(xml) || XMLValidator.validate(xml) !== true) {
+    throw new Error('Invalid or unsafe Tally XML');
+  }
+  const parsed: unknown = parser.parse(xml);
+  const lineErrors = elements(parsed, 'LINEERROR').map((item) => value(item)).filter((text) => text !== '');
+  const root = object(parsed);
+  const data = object(object(object(root?.ENVELOPE)?.BODY)?.DATA);
+  const result = object(data?.IMPORTRESULT) ?? data;
+  return {
+    created: Number(value(result?.CREATED)) || 0,
+    altered: Number(value(result?.ALTERED)) || 0,
+    lineErrors,
+  };
 }
 
 function responseRecords(xml: string, tag: string): Xml[] {
@@ -419,12 +471,20 @@ export class TallyClient {
     }
     const date = day.replaceAll('-', '');
     const id = 'Tally Workspace Vouchers';
-    const fetch = [...voucherFetch, ...(inventory ? voucherInventoryFetch : [])].join(',');
-    const tdl = '<TDL><TDLMESSAGE>' +
+    const tdlFor = (fetch: string) => '<TDL><TDLMESSAGE>' +
       `<COLLECTION NAME="${id}"><TYPE>Voucher</TYPE><FETCH>${fetch}</FETCH><FILTER>WorkspaceVoucherDay</FILTER></COLLECTION>` +
       `<SYSTEM TYPE="Formulae" NAME="WorkspaceVoucherDay">${voucherDateKey} = ${date}</SYSTEM>` +
       '</TDLMESSAGE></TDL>';
-    const xml = await this.send(envelope('Collection', id, selection + dateVariables(period), tdl));
+    const variables = selection + dateVariables(period);
+    let xml: string;
+    try {
+      xml = await this.send(envelope('Collection', id, variables,
+        tdlFor([...voucherFetch, ...(inventory ? voucherInventoryFetch : [])].join(','))));
+    } catch (error) {
+      if (!isResponseTooLarge(error)) throw error;
+      xml = await this.send(envelope('Collection', id, variables,
+        tdlFor([...voucherFetchFallback, ...(inventory ? voucherInventoryFetch : [])].join(','))));
+    }
     const { body, status } = decodeResponse(xml);
     const data = object(body?.DATA);
     if (status !== '1' || !data || !Object.hasOwn(data, 'COLLECTION')) {
@@ -460,6 +520,76 @@ export class TallyClient {
     return this.vouchersForPeriod(await this.companySelection(company), periodSchema.parse(period), inventory);
   }
 
+  /** The GUID and MasterID Tally assigned the master it just created or altered, read back by its unique name. */
+  private async readBackMaster(collection: Exclude<PushTask['collection'], 'vouchers'>, selection: string, name: string) {
+    const type = sourceCollections[collection];
+    const id = 'Tally Workspace Push Read-back';
+    const tdl = '<TDL><TDLMESSAGE>' +
+      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>Name,GUID,MasterID</FETCH><FILTER>WorkspacePushReadback</FILTER></COLLECTION>` +
+      `<SYSTEM TYPE="Formulae" NAME="WorkspacePushReadback">$Name = "${escapeXml(name)}"</SYSTEM>` +
+      '</TDLMESSAGE></TDL>';
+    const [record] = responseRecords(await this.send(envelope('Collection', id, selection, tdl)), type.toUpperCase());
+    if (!record) throw new Error('Tally did not return the pushed record on read-back');
+    return { guid: required(record.GUID, 'GUID'), masterId: value(record.MASTERID) };
+  }
+
+  /** The GUID Tally assigned the voucher it just created or altered, read back by the REMOTEID sent with it. */
+  private async readBackVoucher(selection: string, date: string, externalId: string) {
+    const { records } = await this.vouchersForDay(selection, date, false);
+    const match = records.find((record) => value(record.REMOTEID) === externalId);
+    if (!match) throw new Error('Tally did not return the pushed voucher on read-back');
+    return { guid: required(match.GUID, 'GUID'), masterId: value(match.MASTERID) };
+  }
+
+  /**
+   * Pushes 1 to 50 records into one company in a single Tally request, then reads each one back to confirm it
+   * persisted and to capture the GUID/MasterID Tally assigned it. Tally reports a batch's created/altered counts
+   * and line-error text together rather than per record, so a batch that is not a clean success is resolved one
+   * record at a time against a fresh request, which costs one extra round trip per record but tells exactly which
+   * one failed and why. A record whose HTTP call never completed is reported `unknown`, never retried automatically,
+   * because Tally may already have applied it.
+   */
+  async pushRecords(company: string, tasks: PushTask[]): Promise<PushOutcome[]> {
+    if (tasks.length === 0 || tasks.length > 50) throw new RefusedRequest('Push 1 to 50 records in one request');
+    let selection: string;
+    let xml: string;
+    try {
+      selection = await this.companySelection(company);
+      xml = await this.send(buildImportEnvelope(selection, tasks));
+    } catch (error) {
+      return tasks.map((task) => ({ externalId: task.externalId, outcome: 'unknown',
+        message: error instanceof Error ? error.message : 'Tally request failed' }));
+    }
+    const { created, altered, lineErrors } = decodeImportResult(xml);
+    if (lineErrors.length > 0 && tasks.length > 1) {
+      const outcomes: PushOutcome[] = [];
+      for (const task of tasks) outcomes.push(...(await this.pushRecords(company, [task])));
+      return outcomes;
+    }
+    if (lineErrors.length > 0) {
+      const duplicate = lineErrors.some((message) => /already exists|duplicate/iu.test(message));
+      return [{ externalId: tasks[0]!.externalId, outcome: duplicate ? 'duplicate' : 'exception', message: lineErrors.join('; ') }];
+    }
+    if (created + altered !== tasks.length) {
+      return tasks.map((task) => ({ externalId: task.externalId, outcome: 'unknown',
+        message: 'Tally reported a different number of applied records than were sent' }));
+    }
+    const outcomes: PushOutcome[] = [];
+    for (const task of tasks) {
+      try {
+        const readback = task.collection === 'vouchers'
+          ? await this.readBackVoucher(selection, task.fields.date, task.externalId)
+          : await this.readBackMaster(task.collection, selection, task.fields.name);
+        outcomes.push({ externalId: task.externalId, outcome: task.action === 'alter' ? 'altered' : 'created',
+          guid: readback.guid, masterId: readback.masterId });
+      } catch (error) {
+        outcomes.push({ externalId: task.externalId, outcome: 'unknown',
+          message: error instanceof Error ? error.message : 'Read-back failed' });
+      }
+    }
+    return outcomes;
+  }
+
   async sourceSnapshot(company: string, collection: SourceCollection, dates?: DateRange, inventory = false) {
     if (!Object.hasOwn(sourceCollections, collection)) throw new RefusedRequest('Unsupported source collection');
     const type = sourceCollections[collection];
@@ -478,10 +608,17 @@ export class TallyClient {
     const id = 'Tally Workspace Source';
     const companyFilter = '<FILTER>WorkspaceSourceCompany</FILTER>';
     const companyFormula = '<SYSTEM TYPE="Formulae" NAME="WorkspaceSourceCompany">$Name = ##SVCurrentCompany</SYSTEM>';
-    const tdl = '<TDL><TDLMESSAGE>' +
-      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>${masterFetch[collection] ?? '*'}</FETCH>${collection === 'company' ? companyFilter : ''}</COLLECTION>` +
+    const fieldsFor = (fetch: string) => '<TDL><TDLMESSAGE>' +
+      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>${fetch}</FETCH>${collection === 'company' ? companyFilter : ''}</COLLECTION>` +
       (collection === 'company' ? companyFormula : '') + '</TDLMESSAGE></TDL>';
-    const xml = await this.send(envelope('Collection', id, selection, tdl));
+    let xml: string;
+    try {
+      xml = await this.send(envelope('Collection', id, selection, fieldsFor(masterFetch[collection] ?? '*')));
+    } catch (error) {
+      const fallback = masterFetchFallback[collection];
+      if (!fallback || !isResponseTooLarge(error)) throw error;
+      xml = await this.send(envelope('Collection', id, selection, fieldsFor(fallback)));
+    }
     const { body, status } = decodeResponse(xml);
     const data = object(body?.DATA);
     if (status !== '1' || !data || !Object.hasOwn(data, 'COLLECTION')) {
@@ -528,15 +665,30 @@ export class TallyClient {
     if (dataset === 'customer-ledgers') {
       const id = 'Tally SaaS Customer Ledgers';
       // Every ledger under Sundry Debtors, including those in groups the company created below it.
-      const tdl = '<TDL><TDLMESSAGE>' +
+      const fieldsFor = (fetch: string) => '<TDL><TDLMESSAGE>' +
         `<COLLECTION NAME="${id}"><TYPE>Ledger</TYPE><CHILDOF>$$GroupSundryDebtors</CHILDOF><BELONGSTO>Yes</BELONGSTO>` +
-        `<FETCH>${customerFetch}</FETCH></COLLECTION></TDLMESSAGE></TDL>`;
-      const data = responseRecords(await this.send(envelope('Collection', id, selection, tdl)), 'LEDGER');
+        `<FETCH>${fetch}</FETCH></COLLECTION></TDLMESSAGE></TDL>`;
+      let xml: string;
+      try {
+        xml = await this.send(envelope('Collection', id, selection, fieldsFor('*')));
+      } catch (error) {
+        if (!isResponseTooLarge(error)) throw error;
+        xml = await this.send(envelope('Collection', id, selection, fieldsFor(ledgerFetchFallback)));
+      }
+      const data = responseRecords(xml, 'LEDGER');
       return { company: name, dataset, data, accounting_status: 'unreconciled' };
     }
     if (Object.hasOwn(collectionForDataset, dataset)) {
       const collection = collectionForDataset[dataset as keyof typeof collectionForDataset];
-      const data = responseRecords(await this.send(collectionRequest(collection, selection)), collection.toUpperCase());
+      let xml: string;
+      try {
+        xml = await this.send(collectionFetchRequest(collection, selection, '*'));
+      } catch (error) {
+        const fallback = bulkFetchFallback[collection];
+        if (!fallback || !isResponseTooLarge(error)) throw error;
+        xml = await this.send(collectionFetchRequest(collection, selection, fallback));
+      }
+      const data = responseRecords(xml, collection.toUpperCase());
       return { company: name, dataset, data, accounting_status: 'unreconciled' };
     }
     const period = periodSchema.parse(dates);

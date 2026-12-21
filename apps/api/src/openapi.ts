@@ -40,9 +40,12 @@ const device = { auth: 'device' as const };
 const period = object({ from: { type: 'string', format: 'date' }, to: { type: 'string', format: 'date' } });
 const data = object({ data: list });
 const keyInput = object({ organisation_id: uuid, label: text, scopes: {
-  type: 'array', items: { enum: ['companies:read','exports:read','exports:write'] },
+  type: 'array', items: { enum: ['companies:read','exports:read','exports:write','push:write'] },
 } });
 const queued = object({ success: { const: true }, job_id: uuid, status: text });
+const pushCollections = ['ledgers','groups','stock-items','stock-groups','cost-centres','vouchers'];
+const pushRecord = object({ collection: { enum: pushCollections }, externalId: text,
+  action: { enum: ['create','alter'], default: 'create' }, fields: { type: 'object' } }, ['collection','externalId','fields']);
 const datasetParams = [
   organisation, keyHeader, { name: 'company_id', in: 'query', required: true, schema: uuid },
   { name: 'from', in: 'query', schema: period.properties.from }, { name: 'to', in: 'query', schema: period.properties.to },
@@ -137,6 +140,9 @@ export const openapi = {
       monthly_price_minor: { type: 'integer' }, currency: text }) }) },
     '/companies': { get: route('List accessible companies', 200, { parameters: [organisation, ...pageParams], result: data }) },
     '/companies/{id}': { get: route('Get a company', 200, { parameters: [organisation, jobId], result: object({ data: object({ id: uuid, name: text, device_id: uuid }) }) }) },
+    '/companies/{id}/write-access': { post: route('Allow or refuse pushed changes for a company. Workspace owner only; never usable by a scoped API key.', 204, {
+      parameters: [organisation, jobId], body: object({ enabled: { type: 'boolean' } }),
+    }) },
     '/jobs': { get: route('List recent jobs', 200, { parameters: [organisation,
       { name: 'company_id', in: 'query', schema: uuid },
       { name: 'dataset', in: 'query', schema: { const: 'source-snapshot' } }, ...pageParams], result: data }) },
@@ -155,6 +161,14 @@ export const openapi = {
     '/exports/{id}/parts': { get: route('Get temporary signed links to the parts of a divided JSON export, in order. ' +
       'An export is divided when its file is an index with format "tally-workspace-parts": join the "key" array of every part.', 200,
       { parameters: [organisation, jobId], result: object({ urls: { type: 'array', items: text }, expires_in: { type: 'integer' } }) }) },
+    '/push/jobs': { post: route('Push up to 50 records into a company marked to accept pushed changes, with a push:write key.', 202, {
+      parameters: [keyHeader], body: object({ organisation_id: uuid, company_id: uuid,
+        records: { type: 'array', minItems: 1, maxItems: 50, items: pushRecord } }, ['company_id','records']),
+      result: object({ success: { const: true }, job_id: uuid, status: text }),
+    }) },
+    '/push/jobs/{id}': { get: route('Get a push job\'s status and, once completed, a signed link to its per-record outcomes.', 200, {
+      parameters: [organisation, jobId], result: object({ data: { type: 'object' }, outcomes: { type: ['object','null'] } }),
+    }) },
     '/api-keys': {
       get: route('List API keys', 200, { parameters: [organisation], result: data }),
       post: route('Issue an API key', 201, { body: keyInput, result: object({ id: uuid, key: text, label: text, scopes: keyInput.properties.scopes, expires_at: text }) }),

@@ -11,7 +11,7 @@ import { uploadLimitBytes } from '../../../../packages/types/src/parts.ts';
 import { receiptCsv } from '../../../../packages/report-engine/src/formats.ts';
 import { previewCustomReport } from '../../../../packages/report-engine/src/custom.ts';
 import { writeWorkbook } from '../../../../packages/report-engine/src/index.ts';
-import { companyName, periodSchema, reportSchema } from '../../../../packages/validation/src/index.ts';
+import { companyName, periodSchema, pushTaskSchema, reportSchema } from '../../../../packages/validation/src/index.ts';
 import type { Settings, ConnectorState } from '../contract.ts';
 import { PermanentError, readJson } from './read-json.ts';
 
@@ -34,7 +34,8 @@ const jobSchema = z.object({ id: z.uuid(), lease_id: z.uuid(), company: companyN
   parameters: z.object({ period: periodSchema.optional(), voucher_type: companyName.optional(), report: reportSchema.optional(),
     dataset: z.enum([...datasets, 'source-snapshot']).optional(), ledger: companyName.optional(), preview: z.boolean().optional(),
     collection: z.custom<SourceCollection>((value) => typeof value === 'string' && Object.hasOwn(sourceCollections, value)).optional(),
-    format: z.enum(['xlsx','csv','json']).optional() }) });
+    format: z.enum(['xlsx','csv','json']).optional(),
+    push: z.object({ records: z.array(pushTaskSchema).min(1).max(50) }).optional() }) });
 const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 declare const __TALLY_CONNECTOR_DEFAULT_API__: string;
 const defaultSettings: Settings = {
@@ -113,8 +114,9 @@ type Job = z.infer<typeof jobSchema>;
 async function execute(job: Job) {
   const path = '/jobs/' + job.id;
   const claim = { lease_id: job.lease_id };
-  const { collection, dataset, period } = job.parameters;
-  const label = `${collection ?? dataset ?? 'receipts'}${period ? ' ' + period.from + ' to ' + period.to : ''}`;
+  const { collection, dataset, period, push } = job.parameters;
+  const label = push ? `push ${push.records.length} record${push.records.length === 1 ? '' : 's'}`
+    : `${collection ?? dataset ?? 'receipts'}${period ? ' ' + period.from + ' to ' + period.to : ''}`;
   let directory: string | undefined;
   // Reading a long range from Tally can outlast the five-minute lease, so the lease is renewed while the job runs.
   let stage: 'processing' | 'uploading' = 'processing';
@@ -123,6 +125,13 @@ async function execute(job: Job) {
   try {
     if (!stored.companies.includes(job.company)) throw new Error('Company is not authorised');
     await request(path + '/progress', { ...claim, status: 'processing' });
+    if (push) {
+      const outcomes = await tally().pushRecords(job.company, push.records);
+      stage = 'uploading';
+      await request(path + '/result', undefined, Buffer.from(JSON.stringify(outcomes)), job.lease_id, 'application/json');
+      log(`Cloud push applied (${label})`);
+      return true;
+    }
     const { voucher_type, report, format, preview } = job.parameters;
     let bytes: Uint8Array;
     let contentType = xlsx;
@@ -160,7 +169,7 @@ async function execute(job: Job) {
     // the same way on every attempt, so the service is told not to retry it.
     const retry = !(error instanceof RefusedRequest || error instanceof PermanentError);
     const reason = (error instanceof Error ? error.message : 'unknown error').replace(/[^\x20-\x7e]/gu, ' ').trim().replace(/\.+$/u, '');
-    log(`Cloud export failed (${label}): ${reason.length > 400 ? reason.slice(0, 397) + '...' : reason}. ` +
+    log(`Cloud ${push ? 'push' : 'export'} failed (${label}): ${reason.length > 400 ? reason.slice(0, 397) + '...' : reason}. ` +
       (retry ? 'The service may retry it.' : 'It was not retried because it would fail again.'));
     await request(path + '/fail', retry ? claim : { ...claim, retry: false }).catch(async (failure: unknown) => {
       // A cloud API that predates the retry field rejects it. Report the failure as before so the job does not stay leased.

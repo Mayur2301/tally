@@ -4,6 +4,31 @@ Open Swagger UI at `/docs` or read the OpenAPI 3.1 document at `/openapi.json`. 
 
 For session-token requests, include `organisation_id` as documented. For scoped API keys, the organisation defaults to the key's owner. Use an API key with `exports:write` to queue and `exports:read` to inspect and download. The basic company query below uses `companies:read`.
 
+## Pushing changes into Tally
+
+`POST /api/v1/push/jobs` with a `push:write` key applies changes to the connector's live TallyPrime instead of reading from it. The workspace owner must first mark the target company to accept pushed changes (dashboard → Companies → "Pushed changes"); a company that has not been marked this way, and any company on a plan without API access, refuses every push request. Send `company_id`, an `Idempotency-Key`, and `records`: an array of up to 50 objects, each
+
+```json
+{ "collection": "ledgers", "externalId": "your-own-id-for-this-record", "action": "create",
+  "fields": { "name": "Acme Corp", "parent": "Sundry Debtors" } }
+```
+
+`collection` is one of `ledgers`, `groups`, `stock-items`, `stock-groups`, `cost-centres` or `vouchers`. `externalId` is your own stable key for the record — send the same value on every later push of it, and the identity map resolves it to Tally's own GUID, issuing an alter instead of a duplicate create. `action` is `create` or `alter`; it is a request, not a guarantee, since the identity map decides what Tally is actually asked to do. A voucher's `fields` are `date`, `voucherTypeName`, optional `partyLedgerName`/`narration`/`reference`, and `postings`: at least two `{ "ledger": "...", "amount": "..." }` objects (a negative amount is a debit).
+
+The response is `{ "job_id": "...", "status": "pending" }`, HTTP 202. Poll `GET /api/v1/push/jobs/{id}`; once `status` is `completed`, `outcomes` is a signed link to a JSON array, one entry per record in the order sent:
+
+```json
+{ "externalId": "your-own-id-for-this-record", "outcome": "created", "guid": "...", "masterId": "..." }
+```
+
+`outcome` is one of:
+- `created` / `altered` — applied, and read back from Tally to confirm it; `guid` and `masterId` are Tally's own identity for it
+- `duplicate` — Tally already had this externalId; nothing changed, and this is not a failure
+- `exception` — Tally rejected it; `message` holds Tally's own text
+- `unknown` — the outcome was never confirmed (a dropped connection, for example). **Resubmit the exact same record with the same externalId** rather than treating it as failed or retrying blindly: if it was in fact applied, the identity map makes the resubmission an alter, not a second create.
+
+Only the workspace owner can turn pushed changes on or off for a company, and only from the dashboard; a `push:write` key cannot do this for itself, including for a company it can otherwise push to.
+
 ## Large results
 
 A JSON result of more than 8 MiB is stored as numbered parts of about 4 MiB (at most 64) and a small index. `GET /api/v1/exports/{id}` then returns a link to the index, a JSON object whose `format` is `tally-workspace-parts`, `version` is 1, and whose `key` names the array the parts carry (`data` for datasets, `records` for a voucher snapshot) with `parts` and `bytes`, the byte length of each part. Call `GET /api/v1/exports/{id}/parts` for `{ "urls": [...] }`, short-lived signed links to the parts in order. Download them all, check each length against `bytes`, and concatenate the `key` array of every part. The result is the index without its `format`, `version`, `key`, `parts` and `bytes` fields, and with that array. Results that fit one upload are unchanged, so check for the index only when the file is small and has this `format`. Parts expire with the export.
