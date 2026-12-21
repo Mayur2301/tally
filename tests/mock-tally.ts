@@ -68,7 +68,7 @@ const masterGuids = new Map<string, { guid: string; masterId: string }>();
 
 /** A synthetic read-back reply for the master this connector just pushed, keyed by the name the read-back filters on. */
 export function pushReadback(body: string) {
-  const [, tag] = body.match(/<COLLECTION NAME="Tally Workspace Push Read-back"[^>]*><TYPE>(\w+)<\/TYPE>/u) ?? [];
+  const [, tag] = body.match(/<COLLECTION NAME="Tally Workspace Push Read-back [^"]*"><TYPE>(\w+)<\/TYPE>/u) ?? [];
   const [, name] = body.match(/\$Name = "([^"]*)"/u) ?? [];
   if (!tag || !name) return undefined;
   let identity = masterGuids.get(name);
