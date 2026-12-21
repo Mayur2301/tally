@@ -34,9 +34,10 @@ function realImportResponse(created: number, altered: number) {
     '<ERRORS>0</ERRORS><CANCELLED>0</CANCELLED><EXCEPTIONS>0</EXCEPTIONS></RESPONSE>';
 }
 
-function masterReadback(name: string, guid: string, masterId: string) {
+// AlterID, not MasterID: MasterID is a Voucher-only native field, confirmed against a live TallyPrime instance.
+function masterReadback(name: string, guid: string, alterId: string) {
   return `<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>` +
-    `<LEDGER><NAME>${name}</NAME><GUID>${guid}</GUID><MASTERID>${masterId}</MASTERID></LEDGER>` +
+    `<LEDGER><NAME>${name}</NAME><GUID>${guid}</GUID><ALTERID>${alterId}</ALTERID></LEDGER>` +
     '</COLLECTION></DATA></BODY></ENVELOPE>';
 }
 

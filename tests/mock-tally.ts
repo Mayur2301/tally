@@ -68,7 +68,7 @@ const masterGuids = new Map<string, { guid: string; masterId: string }>();
 
 /** A synthetic read-back reply for the master this connector just pushed, keyed by the name the read-back filters on. */
 export function pushReadback(body: string) {
-  const [, tag] = body.match(/<COLLECTION NAME="Tally Workspace Push Read-back"><TYPE>(\w+)<\/TYPE>/u) ?? [];
+  const [, tag] = body.match(/<COLLECTION NAME="Tally Workspace Push Read-back"[^>]*><TYPE>(\w+)<\/TYPE>/u) ?? [];
   const [, name] = body.match(/\$Name = "([^"]*)"/u) ?? [];
   if (!tag || !name) return undefined;
   let identity = masterGuids.get(name);
@@ -76,8 +76,9 @@ export function pushReadback(body: string) {
     identity = { guid: `mock-guid-${name}`, masterId: String(nextMasterId++) };
     masterGuids.set(name, identity);
   }
+  // AlterID, not MasterID: MasterID is a Voucher-only native field, confirmed against a live TallyPrime instance.
   return '<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>' +
-    `<${tag.toUpperCase()}><NAME>${name}</NAME><GUID>${identity.guid}</GUID><MASTERID>${identity.masterId}</MASTERID></${tag.toUpperCase()}>` +
+    `<${tag.toUpperCase()}><NAME>${name}</NAME><GUID>${identity.guid}</GUID><ALTERID>${identity.masterId}</ALTERID></${tag.toUpperCase()}>` +
     '</COLLECTION></DATA></BODY></ENVELOPE>';
 }
 

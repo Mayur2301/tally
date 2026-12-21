@@ -522,17 +522,22 @@ export class TallyClient {
     return this.vouchersForPeriod(await this.companySelection(company), periodSchema.parse(period), inventory);
   }
 
-  /** The GUID and MasterID Tally assigned the master it just created or altered, read back by its unique name. */
+  /**
+   * The GUID and AlterID Tally assigned the master it just created or altered, read back by its unique name.
+   * `MasterID` is a Voucher-only native field - every master fetch elsewhere in this file reads `AlterID` instead,
+   * and requesting `MasterID` on a master type fails the whole TDL collection to compile, confirmed against a live
+   * TallyPrime instance ("Could not find description!" for a collection that should exist).
+   */
   private async readBackMaster(collection: Exclude<PushTask['collection'], 'vouchers'>, selection: string, name: string) {
     const type = sourceCollections[collection];
     const id = 'Tally Workspace Push Read-back';
     const tdl = '<TDL><TDLMESSAGE>' +
-      `<COLLECTION NAME="${id}" ISINITIALIZE="Yes"><TYPE>${type}</TYPE><FETCH>Name,GUID,MasterID</FETCH><FILTER>WorkspacePushReadback</FILTER></COLLECTION>` +
+      `<COLLECTION NAME="${id}" ISINITIALIZE="Yes"><TYPE>${type}</TYPE><FETCH>Name,GUID,AlterID</FETCH><FILTER>WorkspacePushReadback</FILTER></COLLECTION>` +
       `<SYSTEM TYPE="Formulae" NAME="WorkspacePushReadback">$Name = "${escapeXml(name)}"</SYSTEM>` +
       '</TDLMESSAGE></TDL>';
     const [record] = responseRecords(await this.send(envelope('Collection', id, selection, tdl)), type.toUpperCase());
     if (!record) throw new Error('Tally did not return the pushed record on read-back');
-    return { guid: required(record.GUID, 'GUID'), masterId: value(record.MASTERID) };
+    return { guid: required(record.GUID, 'GUID'), masterId: value(record.ALTERID) };
   }
 
   /** The GUID Tally assigned the voucher it just created or altered, read back by the REMOTEID sent with it. */
