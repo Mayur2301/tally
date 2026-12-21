@@ -525,21 +525,25 @@ export class TallyClient {
   /**
    * The GUID and AlterID Tally assigned the master it just created or altered, read back by its unique name.
    * `MasterID` is a Voucher-only native field - every master fetch elsewhere in this file reads `AlterID` instead,
-   * and requesting `MasterID` on a master type fails the whole TDL collection to compile. The collection and filter
-   * names must also be unique per call, not a fixed constant: a live TallyPrime instance fails to redefine an
-   * inline collection under a name it has already seen in the same session, even with `ISINITIALIZE="Yes"` - both
-   * confirmed against a live installation ("Could not find description!" for a collection that should exist).
+   * and requesting `MasterID` on a master type fails the whole TDL collection to compile.
+   *
+   * The collection name must contain no hyphen anywhere, including in its fixed label: a live TallyPrime instance
+   * reliably answered "Error in TDL ... Could not find description!" for a name such as "...Read-back 123-abc",
+   * with `ISINITIALIZE="Yes"` present, no FILTER/SYSTEM formula, no preceding write and a never-before-used name -
+   * while the exact same request with every hyphen removed succeeded immediately. Tally's TDL name resolution
+   * appears to treat `-` as a token separator (or subtraction) rather than a literal character in an object name.
+   * `ISINITIALIZE="Yes"` is still kept, matching every other ad-hoc TDL collection this file sends (see `tdlFor`).
    */
   private async readBackMaster(collection: Exclude<PushTask['collection'], 'vouchers'>, selection: string, name: string) {
     const type = sourceCollections[collection];
-    const unique = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const id = `Tally Workspace Push Read-back ${unique}`;
-    const filter = `WorkspacePushReadback${unique.replaceAll(/[^\w]/gu, '')}`;
+    const id = `Tally Workspace Push Readback ${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
     const tdl = '<TDL><TDLMESSAGE>' +
-      `<COLLECTION NAME="${id}"><TYPE>${type}</TYPE><FETCH>Name,GUID,AlterID</FETCH><FILTER>${filter}</FILTER></COLLECTION>` +
-      `<SYSTEM TYPE="Formulae" NAME="${filter}">$Name = "${escapeXml(name)}"</SYSTEM>` +
+      `<COLLECTION NAME="${id}" ISINITIALIZE="Yes"><TYPE>${type}</TYPE><FETCH>Name,GUID,AlterID</FETCH></COLLECTION>` +
       '</TDLMESSAGE></TDL>';
-    const [record] = responseRecords(await this.send(envelope('Collection', id, selection, tdl)), type.toUpperCase());
+    const records = responseRecords(await this.send(envelope('Collection', id, selection, tdl)), type.toUpperCase());
+    // Tally renders this field as the NAME attribute on the record's own tag, not a <NAME> child - the same quirk
+    // handled the same way at every other place in this file that reads a record's name (see `companies` above).
+    const record = records.find((candidate) => value(candidate.NAME ?? candidate['@_NAME']) === name);
     if (!record) throw new Error('Tally did not return the pushed record on read-back');
     return { guid: required(record.GUID, 'GUID'), masterId: value(record.ALTERID) };
   }
@@ -585,12 +589,18 @@ export class TallyClient {
       return tasks.map((task) => ({ externalId: task.externalId, outcome: 'unknown',
         message: 'Tally reported a different number of applied records than were sent' }));
     }
+    // Asking Tally to compile a fresh ad-hoc TDL collection immediately after an Import Data write made a live
+    // TallyPrime instance crash outright, repeatedly, even with no FILTER/SYSTEM formula at all (see readBackMaster) -
+    // confirmed by removing the filter and still crashing it. A short pause before the read-back request lets
+    // Tally's report engine settle after the write; this is the next thing to try, not yet confirmed as a full fix.
+    await new Promise((resolve) => setTimeout(resolve, 2000));
     const outcomes: PushOutcome[] = [];
     for (const task of tasks) {
       try {
         const readback = task.collection === 'vouchers'
           ? await this.readBackVoucher(selection, task.fields.date, task.externalId)
           : await this.readBackMaster(task.collection, selection, task.fields.name);
+
         outcomes.push({ externalId: task.externalId, outcome: task.action === 'alter' ? 'altered' : 'created',
           guid: readback.guid, masterId: readback.masterId });
       } catch (error) {

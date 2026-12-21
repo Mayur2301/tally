@@ -64,22 +64,31 @@ export function importResult(body: string) {
 }
 
 let nextMasterId = 1;
-const masterGuids = new Map<string, { guid: string; masterId: string }>();
+const masterGuids = new Map<string, { tag: string; guid: string; masterId: string }>();
 
-/** A synthetic read-back reply for the master this connector just pushed, keyed by the name the read-back filters on. */
-export function pushReadback(body: string) {
-  const [, tag] = body.match(/<COLLECTION NAME="Tally Workspace Push Read-back [^"]*"><TYPE>(\w+)<\/TYPE>/u) ?? [];
-  const [, name] = body.match(/\$Name = "([^"]*)"/u) ?? [];
-  if (!tag || !name) return undefined;
-  let identity = masterGuids.get(name);
-  if (!identity) {
-    identity = { guid: `mock-guid-${name}`, masterId: String(nextMasterId++) };
-    masterGuids.set(name, identity);
+/** Records the name of every master an Import Data request just created or altered, so a later read-back can find it. */
+export function registerPushedMasters(body: string) {
+  for (const match of body.matchAll(/<(LEDGER|GROUP|STOCKITEM|STOCKGROUP|COSTCENTRE) NAME="([^"]*)" ACTION=/gu)) {
+    const [, tag, name] = match;
+    if (tag && name && !masterGuids.has(name)) masterGuids.set(name, { tag, guid: `mock-guid-${name}`, masterId: String(nextMasterId++) });
   }
+}
+
+/**
+ * A synthetic read-back reply for every master pushed so far of the requested type. The real read-back (see
+ * `readBackMaster` in the engine) fetches the whole collection with no FILTER/SYSTEM formula and matches the name in
+ * code, because that combination, sent right after an Import Data write, reliably crashed a live TallyPrime
+ * instance - so this mock must answer the same shape of request, not a filtered one.
+ */
+export function pushReadback(body: string) {
+  const [, tag] = body.match(/<COLLECTION NAME="Tally Workspace Push Readback [^"]*"><TYPE>(\w+)<\/TYPE>/u) ?? [];
+  if (!tag) return undefined;
+  const matches = [...masterGuids.entries()].filter(([, identity]) => identity.tag.toUpperCase() === tag.toUpperCase());
+  if (matches.length === 0) return undefined;
   // AlterID, not MasterID: MasterID is a Voucher-only native field, confirmed against a live TallyPrime instance.
-  return '<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>' +
-    `<${tag.toUpperCase()}><NAME>${name}</NAME><GUID>${identity.guid}</GUID><ALTERID>${identity.masterId}</ALTERID></${tag.toUpperCase()}>` +
-    '</COLLECTION></DATA></BODY></ENVELOPE>';
+  const records = matches.map(([name, identity]) =>
+    `<${tag.toUpperCase()}><NAME>${name}</NAME><GUID>${identity.guid}</GUID><ALTERID>${identity.masterId}</ALTERID></${tag.toUpperCase()}>`);
+  return '<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>' + records.join('') + '</COLLECTION></DATA></BODY></ENVELOPE>';
 }
 
 export function mockTally() {
@@ -101,6 +110,7 @@ export function mockTally() {
     const day = body.includes('<ID>Tally Workspace Vouchers</ID>') ? requestedDay(body) : undefined;
     const types = body.includes('<TYPE>VoucherType</TYPE>');
     const importing = body.includes('<TALLYREQUEST>Import Data</TALLYREQUEST>');
+    if (importing) registerPushedMasters(body);
     const readback = importing ? undefined : pushReadback(body);
     const selected = body.includes('<SVCURRENTCOMPANY TYPE="String">Synthetic &amp; Co</SVCURRENTCOMPANY>');
     if (request.method !== 'POST' || !(importing || body.includes('<TALLYREQUEST>Export</TALLYREQUEST>')) ||
