@@ -29,6 +29,15 @@ The response is `{ "job_id": "...", "status": "pending" }`, HTTP 202. Poll `GET 
 
 Only the workspace owner can turn pushed changes on or off for a company, and only from the dashboard; a `push:write` key cannot do this for itself, including for a company it can otherwise push to.
 
+## Editing and pushing records from the dashboard
+
+The dashboard's "Push records" page lets a signed-in user edit a record and push it directly, without an API key, using the same identity resolution and read-back as above. A draft is identified by `(company_id, collection, external_id)`:
+
+- `PUT /api/v1/records` — `{ "company_id", "collection", "external_id", "fields" }`; `fields` is validated against the same schema as a pushed record's `fields` for that `collection`, and saving again with the same `external_id` overwrites the draft rather than creating another one.
+- `GET /api/v1/records?company_id=&collection=` — lists drafts for a company and collection.
+- `GET /api/v1/records/{id}` — one draft, including its current `status` (`draft` / `pushing` / `pushed` / `exception`) and, once Tally has responded, `tally_guid` and `message`.
+- `POST /api/v1/records/{id}/push` — queues it through the same push pipeline (requires an `Idempotency-Key`); the draft is altered rather than created once a previous push has confirmed its Tally GUID.
+
 ## Large results
 
 A JSON result of more than 8 MiB is stored as numbered parts of about 4 MiB (at most 64) and a small index. `GET /api/v1/exports/{id}` then returns a link to the index, a JSON object whose `format` is `tally-workspace-parts`, `version` is 1, and whose `key` names the array the parts carry (`data` for datasets, `records` for a voucher snapshot) with `parts` and `bytes`, the byte length of each part. Call `GET /api/v1/exports/{id}/parts` for `{ "urls": [...] }`, short-lived signed links to the parts in order. Download them all, check each length against `bytes`, and concatenate the `key` array of every part. The result is the index without its `format`, `version`, `key`, `parts` and `bytes` fields, and with that array. Results that fit one upload are unchanged, so check for the index only when the file is small and has this `format`. Parts expire with the export.

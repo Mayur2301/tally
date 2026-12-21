@@ -1,7 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import type { Session } from '@supabase/supabase-js';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowDownToLine, ArrowRight, Bell, Building2, ChevronRight, Database, Eye, EyeOff, FileBarChart, FileSpreadsheet, KeyRound, LayoutDashboard, ListTree, LogOut, Menu, Monitor, Moon, RefreshCw, Search, Settings2, Sun, Users, Wallet, X } from 'lucide-react';
+import { Activity, ArrowDownToLine, ArrowRight, Bell, Building2, ChevronRight, Database, Eye, EyeOff, FileBarChart, FileSpreadsheet, KeyRound, LayoutDashboard, ListTree, LogOut, Menu, Monitor, Moon, RefreshCw, Search, Send, Settings2, Sun, Users, Wallet, X } from 'lucide-react';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -26,12 +26,15 @@ const CloudSnapshots = lazy(() => import('./CloudSnapshots.tsx'));
 const CompanyWhiteboard = lazy(() => import('./CompanyWhiteboard.tsx'));
 import CustomerLedgers from './CustomerLedgers.tsx';
 const PlatformWorkspaces = lazy(() => import('./PlatformWorkspaces.tsx'));
+const PushRecords = lazy(() => import('./PushRecords.tsx'));
+import type { DraftRecord } from './PushRecords.tsx';
 const nav = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'devices', label: 'Connected devices', icon: Monitor },
   { id: 'companies', label: 'Tally companies', icon: Building2 },
   { id: 'sync', label: 'Tally sync', icon: RefreshCw },
   { id: 'data', label: 'Synced data', icon: Database },
+  { id: 'push-records', label: 'Push records', icon: Send },
   { id: 'whiteboard', label: 'Company whiteboard', icon: ListTree },
   { id: 'entry', label: 'Receipt entry', icon: FileSpreadsheet },
   { id: 'reports', label: 'Tally reports', icon: FileBarChart },
@@ -51,7 +54,7 @@ type Page = typeof nav[number]['id'];
 const navigationGroups: { label: string; pages: Page[] }[] = [
   { label: 'Workspace', pages: ['overview'] },
   { label: 'Tally integration', pages: ['devices', 'companies', 'sync'] },
-  { label: 'Data', pages: ['data', 'whiteboard', 'entry'] },
+  { label: 'Data', pages: ['data', 'push-records', 'whiteboard', 'entry'] },
   { label: 'Reports & exports', pages: ['reports', 'inventory', 'exports', 'advanced-export', 'history', 'schedules'] },
   { label: 'Management', pages: ['keys', 'team', 'billing', 'activity', 'settings', 'admin'] },
 ];
@@ -587,6 +590,19 @@ function Dashboard({ session }: { session: Session }) {
             <button className="secondary" onClick={() => navigate('exports')}>Request a receipt workbook</button>}
         </Panel>
       </>}
+      {selected && page === 'push-records' && <Panel title="Push records into Tally">
+        <Suspense fallback={<p role="status">Loading push records...</p>}>
+          <PushRecords key={orgId} companies={companies.data?.data ?? []} busy={busy} run={run}
+            list={async (companyId, collection) => (await api<List<DraftRecord>>(session,
+              '/records?' + new URLSearchParams({ organisation_id: orgId!, company_id: companyId, collection }))).data}
+            save={async (companyId, collection, externalId, fields) => (await api<{ data: DraftRecord }>(session,
+              '/records' + orgQuery, { method: 'PUT', body: JSON.stringify({
+                company_id: companyId, collection, external_id: externalId, fields }) })).data}
+            push={(id) => api<{ job_id: string }>(session, `/records/${id}/push${orgQuery}`,
+              { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } })}
+            poll={async (id) => (await api<{ data: DraftRecord & { status: string } }>(session, `/records/${id}${orgQuery}`)).data} />
+        </Suspense>
+      </Panel>}
       {selected && page === 'entry' && <Panel title="Visual receipt entry">
         <Suspense fallback={<p role="status">Loading receipt entry...</p>}>
           <ReceiptEntry key={orgId} companies={companies.data?.data ?? []} />

@@ -4,10 +4,10 @@ import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
-import { additionalNativeReports, datasets, sourceCollections, voucherDetailReports, type SourceCollection } from '../../../packages/types/src/index.ts';
+import { additionalNativeReports, datasets, sourceCollections, voucherDetailReports, writableCollections, type SourceCollection } from '../../../packages/types/src/index.ts';
 import { maxParts, partFileName, partsFormat, uploadLimitBytes } from '../../../packages/types/src/parts.ts';
 import { openapi } from './openapi.ts';
-import { companyName, periodSchema, pushJobSchema, reportSchema } from '../../../packages/validation/src/index.ts';
+import { companyName, externalId, periodSchema, pushJobSchema, pushRecordSchema, pushTaskSchema, reportSchema } from '../../../packages/validation/src/index.ts';
 
 type Env = { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string; WEB_ORIGIN: string; PILOT_ALLOWED_USER_IDS?: string; PUBLIC_REGISTRATION?: string };
 
@@ -146,7 +146,7 @@ app.get('/pricing', publicCors, async (c) => {
 api.use('*', cors({
   origin: (origin, c) => origin === c.env.WEB_ORIGIN ? origin : null,
   allowHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Lease-Id', 'X-Tally-Source-Snapshots'],
-  allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+  allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
 }));
 api.use('*', bodyLimit({ maxSize: 8388608, onError: (c) => c.json({ success: false, error: 'Request exceeds 8 MiB' }, 413) }));
 api.use('*', async (c, next) => {
@@ -434,7 +434,7 @@ api.post('/connector/jobs/:id/result', async (c) => {
     // detection (REMOTEID) instead of the cached identity, not that any data is lost or duplicated.
     const collectionOf = new Map((job.parameters.push.records as { externalId: string; collection: string }[])
       .map((record) => [record.externalId, record.collection]));
-    const outcomes = parseJson(data) as { externalId: string; outcome: string; guid?: string; masterId?: string }[];
+    const outcomes = parseJson(data) as { externalId: string; outcome: string; guid?: string; masterId?: string; message?: string }[];
     for (const outcome of outcomes) {
       if ((outcome.outcome === 'created' || outcome.outcome === 'altered') && outcome.guid) {
         try {
@@ -443,6 +443,15 @@ api.post('/connector/jobs/:id/result', async (c) => {
             p_guid: outcome.guid, p_master_id: outcome.masterId ?? null });
         } catch { /* see comment above: a future push falls back to Tally's own REMOTEID duplicate detection */ }
       }
+      // Best-effort, same reasoning: if this update is lost, the dashboard draft simply stays 'pushing' until the
+      // caller checks the job directly, rather than any outcome being lost.
+      try {
+        await db.from('tally_record_drafts').update({
+          status: outcome.outcome === 'exception' || outcome.outcome === 'unknown' ? 'exception' : 'pushed',
+          message: outcome.message ?? null, tally_guid: outcome.guid ?? null, job_id: null,
+        }).eq('organisation_id', actor.organisation).eq('company_id', job.company_id)
+          .eq('collection', collectionOf.get(outcome.externalId)).eq('external_id', outcome.externalId);
+      } catch { /* see comment above */ }
     }
   }
   return c.body(null, 204);
@@ -594,6 +603,65 @@ api.post('/push/jobs', async (c) => {
   const current = checked(await db.from('extraction_jobs').select('status').eq('id', id).eq('organisation_id', org).single());
   return c.json({ success: true, job_id: id, status: current?.status }, 202);
 });
+const writableCollection = z.enum(writableCollections);
+// A draft is identified by (company, collection, externalId). Saving an edit upserts it; pushing it again after
+// Tally has confirmed a GUID resolves to an Alter, the same identity resolution /push/jobs already does.
+api.put('/records', async (c) => {
+  const { actor, db } = c.var;
+  const input = z.object({ organisation_id: identifier.optional(), company_id: identifier,
+    collection: writableCollection, external_id: externalId, fields: z.unknown() }).strict().parse(await c.req.json());
+  const org = identifier.parse(input.organisation_id ?? actor.organisation);
+  await canAccessCompany(db, actor, org, input.company_id, 'push:write');
+  const validated = pushRecordSchema.parse({ collection: input.collection, externalId: input.external_id, fields: input.fields });
+  const row = checked(await db.from('tally_record_drafts').upsert({
+    organisation_id: org, company_id: input.company_id, collection: input.collection, external_id: input.external_id,
+    fields: validated.fields, status: 'draft', message: null, created_by: actor.id,
+  }, { onConflict: 'organisation_id,company_id,collection,external_id' })
+    .select('id,external_id,fields,status,message,tally_guid,updated_at').single());
+  return c.json({ data: row });
+});
+api.get('/records', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const company = identifier.parse(c.req.query('company_id'));
+  const collection = writableCollection.parse(c.req.query('collection'));
+  await canAccessCompany(db, actor, org, company, 'push:write');
+  const page = pagination.parse({ limit: c.req.query('limit'), offset: c.req.query('offset') });
+  return c.json({ data: checked(await db.from('tally_record_drafts')
+    .select('id,external_id,fields,status,message,tally_guid,updated_at')
+    .eq('organisation_id', org).eq('company_id', company).eq('collection', collection)
+    .order('updated_at', { ascending: false }).range(page.offset, page.offset + page.limit - 1)), pagination: page });
+});
+api.get('/records/:id', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const row = checked(await db.from('tally_record_drafts')
+    .select('id,company_id,collection,external_id,fields,status,message,tally_guid,job_id')
+    .eq('id', identifier.parse(c.req.param('id'))).eq('organisation_id', org).maybeSingle());
+  if (!row) fail(404, 'Record unavailable');
+  await canAccessCompany(db, actor, org, row.company_id, 'push:write');
+  return c.json({ data: row });
+});
+api.post('/records/:id/push', async (c) => {
+  const { actor, db } = c.var;
+  const org = identifier.parse(c.req.query('organisation_id') ?? actor.organisation);
+  const id = identifier.parse(c.req.param('id'));
+  const key = z.string().min(8).max(128).parse(c.req.header('Idempotency-Key'));
+  const draft = checked(await db.from('tally_record_drafts')
+    .select('id,company_id,collection,external_id,fields,tally_guid')
+    .eq('id', id).eq('organisation_id', org).maybeSingle());
+  if (!draft) fail(404, 'Record unavailable');
+  await canAccessCompany(db, actor, org, draft.company_id, 'push:write');
+  const task = pushTaskSchema.parse(draft.tally_guid
+    ? { collection: draft.collection, externalId: draft.external_id, action: 'alter', fields: draft.fields, guid: draft.tally_guid }
+    : { collection: draft.collection, externalId: draft.external_id, action: 'create', fields: draft.fields });
+  const jobId = checked(await db.rpc('queue_tally_push', {
+    p_org: org, p_company: draft.company_id, p_actor: actor.id, p_key: key, p_records: [task],
+  }));
+  checked(await db.from('tally_record_drafts').update({ status: 'pushing', job_id: jobId, message: null }).eq('id', id));
+  return c.json({ job_id: jobId }, 202);
+});
+
 async function getPushJob(db: Db, actor: Actor, org: string, id: string) {
   await membership(db, actor, org, 'push:write');
   const job = checked(await db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts')

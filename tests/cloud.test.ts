@@ -24,6 +24,7 @@ test('applies migration and exercises pairing, tenant bounds, quotas and lease f
   await db.exec(await readFile(new URL('../supabase/migrations/202612080001_device_source_health.sql', import.meta.url), 'utf8'));
   await db.exec(await readFile(new URL('../supabase/migrations/202612080002_cloud_source_snapshots.sql', import.meta.url), 'utf8'));
   await db.exec(await readFile(new URL('../supabase/migrations/202612190001_push_records.sql', import.meta.url), 'utf8'));
+  await db.exec(await readFile(new URL('../supabase/migrations/202612210001_record_drafts.sql', import.meta.url), 'utf8'));
   const scalar = async <T,>(sql: string, args: unknown[] = []) =>
     (await db.query<{ result: T }>(sql, args)).rows[0]?.result;
   assert.equal(await scalar("select public.consume_tally_rate('synthetic',1) result"), true);
@@ -104,6 +105,17 @@ test('applies migration and exercises pairing, tenant bounds, quotas and lease f
   await scalar('select public.upsert_tally_identity($1,$2,$3,$4,$5,$6) result', [org, company, 'ledgers', 'erp-1', 'guid-updated', '42']);
   assert.equal(await scalar('select tally_guid result from public.tally_record_identity where external_id=$1', ['erp-1']), 'guid-updated');
 
+  const draft = await scalar<string>(`insert into public.tally_record_drafts(organisation_id,company_id,collection,external_id,fields,created_by)
+    values ($1,$2,'ledgers','draft-1','{"name":"Acme"}',$3) returning id result`, [org, company, user]);
+  assert.ok(draft);
+  await scalar(`insert into public.tally_record_drafts(organisation_id,company_id,collection,external_id,fields,created_by)
+    values ($1,$2,'ledgers','draft-1','{"name":"Acme Two"}',$3)
+    on conflict (organisation_id,company_id,collection,external_id) do update set fields=excluded.fields returning id result`,
+    [org, company, user]);
+  assert.equal(await scalar('select count(*)::int result from public.tally_record_drafts where external_id=$1', ['draft-1']), 1);
+  assert.deepEqual(await scalar('select fields result from public.tally_record_drafts where id=$1', [draft]), { name: 'Acme Two' });
+  await assert.rejects(db.query("update public.tally_record_drafts set status='bogus' where id=$1", [draft]), /tally_record_drafts_status_check/u);
+
   const invitee = crypto.randomUUID();
   await db.query('insert into auth.users values ($1)', [invitee]);
   await db.query("insert into public.team_invitations(secret_hash,organisation_id,company_ids,expires_at) values ('invite',$1,array[$2::uuid],now()+interval '1 hour')", [org, company]);
@@ -126,6 +138,7 @@ test('applies migration and exercises pairing, tenant bounds, quotas and lease f
   await assert.rejects(db.query('select * from public.claim_tally_job($1,$2,true)', [device, rawJob]), /permission denied/u);
   await assert.rejects(db.query('select public.queue_tally_push($1,$2,$3,$4,$5)', [org, company, user, 'denied', pushRecords]), /permission denied/u);
   await assert.rejects(db.query('select public.upsert_tally_identity($1,$2,$3,$4,$5,$6)', [org, company, 'ledgers', 'erp-1', 'guid', '1']), /permission denied/u);
+  await assert.rejects(db.query('select * from public.tally_record_drafts'), /permission denied/u);
 });
 
 test('Worker health and authentication routes respond with restricted CORS', async () => {
@@ -322,4 +335,56 @@ test('Worker resolves a push record to an Alter once the identity map knows its 
   assert.equal(accepted.status, 202);
   // The caller asked for 'create', but the identity map already knows erp-1's GUID, so the connector is told to alter it.
   assert.deepEqual(queuedRecords, [{ collection: 'ledgers', externalId: 'erp-1', action: 'alter', fields: { name: 'Acme' }, guid: 'guid-xyz' }]);
+});
+
+test('a dashboard draft keeps only its collection\'s writable fields, then pushes as a create or an alter', async (t) => {
+  const user = crypto.randomUUID();
+  const org = crypto.randomUUID();
+  const company = crypto.randomUUID();
+  const job = crypto.randomUUID();
+  const draftId = crypto.randomUUID();
+  let savedFields: unknown;
+  let pushedTask: unknown;
+  let markedPushing = false;
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname === '/auth/v1/user') return Response.json({ id: user });
+    if (url.pathname.endsWith('/consume_tally_rate')) return Response.json(true);
+    if (url.pathname.endsWith('/organisation_members')) return Response.json([{ role: 'owner' }]);
+    if (url.pathname.endsWith('/tally_record_drafts')) {
+      if (init?.method === 'POST') {
+        savedFields = JSON.parse(String(init.body)).fields;
+        return Response.json([{ id: draftId, external_id: 'erp-1', fields: savedFields, status: 'draft', message: null, tally_guid: null, updated_at: new Date().toISOString() }]);
+      }
+      if (init?.method === 'PATCH') {
+        markedPushing = JSON.parse(String(init.body)).status === 'pushing';
+        return Response.json([]);
+      }
+      return Response.json([{ id: draftId, company_id: company, collection: 'ledgers', external_id: 'erp-1', fields: savedFields, tally_guid: null }]);
+    }
+    if (url.pathname.endsWith('/queue_tally_push')) {
+      pushedTask = JSON.parse(String(init?.body)).p_records[0];
+      return Response.json(job);
+    }
+    throw new Error('Unexpected synthetic request: ' + url.pathname);
+  };
+  const env = { WEB_ORIGIN: 'https://workspace.example', SUPABASE_URL: 'https://supabase.synthetic.example', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-key' };
+  const save = (fields: unknown) => worker.fetch(new Request('https://api.example/api/v1/records', {
+    method: 'PUT', headers: { Authorization: 'Bearer synthetic-user-session', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ organisation_id: org, company_id: company, collection: 'ledgers', external_id: 'erp-1', fields }),
+  }), env);
+  // A field the ledger schema does not recognise is refused, not silently dropped.
+  assert.equal((await save({ name: 'Acme', notAllowed: 'x' })).status, 400);
+  const saved = await save({ name: 'Acme', openingBalance: '0' });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(savedFields, { name: 'Acme', openingBalance: '0' });
+  const push = await worker.fetch(new Request(`https://api.example/api/v1/records/${draftId}/push?organisation_id=${org}`, {
+    method: 'POST', headers: { Authorization: 'Bearer synthetic-user-session', 'Idempotency-Key': 'push-key-9' },
+  }), env);
+  assert.equal(push.status, 202);
+  assert.deepEqual(await push.json(), { job_id: job });
+  assert.deepEqual(pushedTask, { collection: 'ledgers', externalId: 'erp-1', action: 'create', fields: { name: 'Acme', openingBalance: '0' } });
+  assert.ok(markedPushing);
 });

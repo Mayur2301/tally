@@ -52,10 +52,12 @@ function voucherMessage(task: VoucherTask) {
     `${entries}</VOUCHER></TALLYMESSAGE>`;
 }
 
-/** One Tally Import envelope covering every task in the batch, sent as a single HTTP request. */
+/** One Tally Import envelope covering every task in the batch, sent as a single HTTP request. A `<VERSION>` tag in
+ *  the header, harmless for Export, makes a real TallyPrime instance reject an Import request outright with
+ *  "Unknown Request, cannot be processed" - confirmed against a live installation, so it is deliberately omitted. */
 export function buildImportEnvelope(selection: string, tasks: PushTask[]): string {
   const messages = tasks.map((task) => task.collection === 'vouchers' ? voucherMessage(task) : masterMessage(task)).join('');
-  return '<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>' +
+  return '<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>' +
     '<BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>All Masters</REPORTNAME>' +
     `<STATICVARIABLES>${selection}</STATICVARIABLES></REQUESTDESC>` +
     `<REQUESTDATA>${messages}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>`;

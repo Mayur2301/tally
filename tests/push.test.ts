@@ -26,6 +26,14 @@ function importResult(created: number, altered: number, lineErrors: string[] = [
     lineErrors.map((message) => `<LINEERROR>${message}</LINEERROR>`).join('') + '</DATA></BODY></ENVELOPE>';
 }
 
+// The exact shape a real TallyPrime instance answers Import Data with: a flat <RESPONSE>, not the
+// <ENVELOPE><BODY><DATA><IMPORTRESULT> shape used above - confirmed against a live installation.
+function realImportResponse(created: number, altered: number) {
+  return `<RESPONSE><CREATED>${created}</CREATED><ALTERED>${altered}</ALTERED><DELETED>0</DELETED>` +
+    '<LASTVCHID>0</LASTVCHID><LASTMID>0</LASTMID><COMBINED>0</COMBINED><IGNORED>0</IGNORED>' +
+    '<ERRORS>0</ERRORS><CANCELLED>0</CANCELLED><EXCEPTIONS>0</EXCEPTIONS></RESPONSE>';
+}
+
 function masterReadback(name: string, guid: string, masterId: string) {
   return `<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>` +
     `<LEDGER><NAME>${name}</NAME><GUID>${guid}</GUID><MASTERID>${masterId}</MASTERID></LEDGER>` +
@@ -50,6 +58,20 @@ test('creates a ledger and reads back its Tally identity', async (t) => {
       assert.match(body, /<LEDGER NAME="Acme Corp" ACTION="Create">/u);
       assert.match(body, /<REMOTEID>erp-cust-1<\/REMOTEID>/u);
       return { xml: importResult(1, 0) };
+    }
+    return { xml: masterReadback('Acme Corp', 'guid-123', '42') };
+  });
+  t.after(() => server.close());
+  const [outcome] = await client.pushRecords('Synthetic & Co', [ledgerTask]);
+  assert.deepEqual(outcome, { externalId: 'erp-cust-1', outcome: 'created', guid: 'guid-123', masterId: '42' });
+});
+
+test('creates a ledger against the flat RESPONSE shape a real TallyPrime instance actually sends, with no VERSION header', async (t) => {
+  const { server, client } = await start((body) => {
+    if (body.includes('<ID>Tally SaaS Company</ID>')) return { xml: fixture('companies.xml') };
+    if (body.includes('<TALLYREQUEST>Import Data</TALLYREQUEST>')) {
+      assert.doesNotMatch(body, /<VERSION>/u);
+      return { xml: realImportResponse(1, 0) };
     }
     return { xml: masterReadback('Acme Corp', 'guid-123', '42') };
   });

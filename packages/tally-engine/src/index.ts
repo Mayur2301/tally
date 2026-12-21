@@ -220,8 +220,10 @@ function decodeImportResult(xml: string) {
   const parsed: unknown = parser.parse(xml);
   const lineErrors = elements(parsed, 'LINEERROR').map((item) => value(item)).filter((text) => text !== '');
   const root = object(parsed);
+  // A real TallyPrime instance answers Import Data with a flat <RESPONSE><CREATED>...</RESPONSE>, not the
+  // <ENVELOPE><BODY><DATA><IMPORTRESULT> shape - confirmed against a live installation. Both are accepted.
   const data = object(object(object(root?.ENVELOPE)?.BODY)?.DATA);
-  const result = object(data?.IMPORTRESULT) ?? data;
+  const result = object(root?.RESPONSE) ?? object(data?.IMPORTRESULT) ?? data;
   return {
     created: Number(value(result?.CREATED)) || 0,
     altered: Number(value(result?.ALTERED)) || 0,
