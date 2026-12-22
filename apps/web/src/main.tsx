@@ -110,7 +110,9 @@ async function api<T>(session: Session, path: string, options: RequestInit = {})
   const response = await fetch(new URL('/api/v1' + path, apiOrigin), { ...options, headers, redirect: 'error' });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
-    throw new Error(result.error ?? `Request failed (${response.status})`);
+    const issue = Array.isArray(result.issues) ? result.issues[0] as { path?: unknown[]; message?: string } : undefined;
+    const detail = issue ? `: ${[...(issue.path ?? [])].join('.')} ${issue.message ?? ''}`.trim() : '';
+    throw new Error((result.error ?? `Request failed (${response.status})`) + detail);
   }
   return (response.status === 204 ? undefined : await response.json()) as T;
 }
