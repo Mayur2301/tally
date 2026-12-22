@@ -7,6 +7,35 @@ import { groupAmount, voucherRegister } from './voucher-register.ts';
 
 const pageSize = 30;
 const columnPageSize = 32;
+// The master datasets this report can also push edits back into, and which push collection each corresponds to -
+// see collectionForDataset in packages/tally-engine/src/index.ts, which reads these same Tally types.
+const pushCollectionForDataset: Record<string, string> = {
+  ledgers: 'ledgers', 'ledger-groups': 'groups', inventory: 'stock-items',
+  'stock-groups': 'stock-groups', 'cost-centres': 'cost-centres',
+};
+// The editable fields for each push collection, and the Tally column each is read back under (see masterFieldTag in
+// packages/tally-engine/src/push.ts). Name is excluded: Tally matches a master by name, so changing it here would
+// create a second record instead of renaming the one being edited.
+const pushFieldsForCollection: Record<string, { key: string; label: string; column: string }[]> = {
+  ledgers: [
+    { key: 'parent', label: 'Parent', column: 'PARENT' },
+    { key: 'openingBalance', label: 'Opening balance', column: 'OPENINGBALANCE' },
+    { key: 'closingBalance', label: 'Closing balance', column: 'CLOSINGBALANCE' },
+    { key: 'creditLimit', label: 'Credit limit', column: 'CREDITLIMIT' },
+    { key: 'partyGstin', label: 'GSTIN', column: 'PARTYGSTIN' },
+  ],
+  groups: [{ key: 'parent', label: 'Parent', column: 'PARENT' }],
+  'stock-items': [
+    { key: 'parent', label: 'Parent', column: 'PARENT' },
+    { key: 'baseUnits', label: 'Base units', column: 'BASEUNITS' },
+    { key: 'openingBalance', label: 'Opening balance', column: 'OPENINGBALANCE' },
+    { key: 'openingValue', label: 'Opening value', column: 'OPENINGVALUE' },
+    { key: 'closingBalance', label: 'Closing balance', column: 'CLOSINGBALANCE' },
+    { key: 'closingValue', label: 'Closing value', column: 'CLOSINGVALUE' },
+  ],
+  'stock-groups': [{ key: 'parent', label: 'Parent', column: 'PARENT' }],
+  'cost-centres': [{ key: 'parent', label: 'Parent', column: 'PARENT' }],
+};
 const descriptions: Record<string, string> = {
   'stock-item-balances': 'Tally returned an empty Stock Summary. These are the stock item balances returned for the requested end date. Compare them with Tally’s stock valuation before use.',
   'order-vouchers': 'Tally returned an empty native report. These are matching order vouchers dated within the selected period. Outstanding quantities require the native order report.',
@@ -42,14 +71,20 @@ const voucherOptions: Record<string, string> = {
 // These report how many vouchers each month has rather than amounts, with the cancelled ones in brackets.
 const countRegisters = new Set(['payment-register', 'contra-register', 'journal-register', 'credit-note-register', 'debit-note-register']);
 
-export default function ReportResult({ scope, id, label, company, load }: {
+export default function ReportResult({ scope, id, label, company, load, savePushDraft, goToPushRecords }: {
   scope: string; id: string; label: string; company: string; load: (signal?: AbortSignal) => Promise<unknown>;
+  savePushDraft?: (collection: string, externalId: string, fields: Record<string, string>) => Promise<unknown>;
+  goToPushRecords?: () => void;
 }) {
   const [page, setPage] = useState(0);
   const [columnPage, setColumnPage] = useState(0);
   const [allFields, setAllFields] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
+  const [editingRow, setEditingRow] = useState<number>();
+  const [editFields, setEditFields] = useState<Record<string, string>>({});
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState('');
   const result = useQuery({ queryKey: ['report-result', scope, id], gcTime: 0, queryFn: async ({ signal }) => {
     const payload = await load(signal);
     const dataset = String((payload as { dataset?: unknown }).dataset ?? '');
@@ -87,6 +122,42 @@ export default function ReportResult({ scope, id, label, company, load }: {
   if (result.isError) return <p role="alert">{result.error.message}</p>;
   const { layout, period, dataset } = result.data;
   const { columns, rows } = register ?? result.data;
+  const pushCollection = savePushDraft ? pushCollectionForDataset[dataset] : undefined;
+  const pushFields = pushCollection ? pushFieldsForCollection[pushCollection] ?? [] : [];
+  function rowIdentity(row: Record<string, string>) {
+    return { name: row.NAME ?? row['@_NAME'] ?? '', guid: row.GUID ?? row['@_GUID'] ?? '' };
+  }
+  function startEdit(ordinal: number) {
+    const row = rows[ordinal];
+    if (!row) return;
+    const next: Record<string, string> = {};
+    for (const { key, column } of pushFields) next[key] = row[column] ?? '';
+    setEditFields(next);
+    setEditError('');
+    setEditingRow(ordinal);
+  }
+  async function saveEdit() {
+    if (editingRow === undefined || !pushCollection || !savePushDraft) return;
+    const row = rows[editingRow];
+    if (!row) return;
+    const { name, guid } = rowIdentity(row);
+    if (!guid) { setEditError('This record has no GUID, so it cannot be matched back to Tally.'); return; }
+    if (!window.confirm(`Push these changes to ${name || 'this record'} into Tally? ` +
+      'This saves them as a draft in Push records, ready for you to push from there.')) return;
+    setEditBusy(true);
+    setEditError('');
+    try {
+      const fields: Record<string, string> = { name };
+      for (const { key } of pushFields) if (editFields[key]?.trim()) fields[key] = editFields[key].trim();
+      await savePushDraft(pushCollection, guid, fields);
+      setEditingRow(undefined);
+      goToPushRecords?.();
+    } catch (failure) {
+      setEditError(failure instanceof Error ? failure.message : 'Unable to save this edit.');
+    } finally {
+      setEditBusy(false);
+    }
+  }
   const start = page * pageSize;
   const end = Math.min(start + pageSize, rows.length);
   const columnStart = columnPage * columnPageSize;
@@ -127,9 +198,31 @@ export default function ReportResult({ scope, id, label, company, load }: {
           onClick={() => setColumnPage(columnPage + 1)}>Next columns</button>
       </div>}
       <div className="table-scroll"><table aria-label={label}><thead><tr>{visibleColumns.map((column) =>
-        <th key={column} scope="col">{heading(column)}</th>)}</tr></thead><tbody>{rows.slice(start, end).map((row, index) =>
-        <tr key={start + index}>{visibleColumns.map((column) =>
-          <td key={column}>{amountLabels.has(heading(column)) ? groupAmount(row[column] ?? '') : row[column]}</td>)}</tr>)}</tbody></table></div>
+        <th key={column} scope="col">{heading(column)}</th>)}{pushCollection && <th scope="col">Edit</th>}</tr></thead>
+        <tbody>{rows.slice(start, end).map((row, index) => <tr key={start + index}>
+          {visibleColumns.map((column) =>
+            <td key={column}>{amountLabels.has(heading(column)) ? groupAmount(row[column] ?? '') : row[column]}</td>)}
+          {pushCollection && <td><button type="button" className="secondary"
+            onClick={() => startEdit(start + index)}>Edit</button></td>}
+        </tr>)}</tbody></table></div>
+      {editingRow !== undefined && pushCollection && rows[editingRow] && (() => {
+        const { name, guid } = rowIdentity(rows[editingRow]!);
+        return <div>
+          <h4>Edit {name || 'record'}</h4>
+          {!guid ? <p role="alert">This record has no GUID, so it cannot be matched back to Tally for editing.</p> : <>
+            <div className="export-form">{pushFields.map(({ key, label: fieldLabel }) => <label key={key}>{fieldLabel}
+              <input value={editFields[key] ?? ''}
+                onChange={(event) => setEditFields({ ...editFields, [key]: event.target.value })} />
+            </label>)}</div>
+            {editError && <p role="alert">{editError}</p>}
+            <div className="inline">
+              <button type="button" className="primary" disabled={editBusy} onClick={() => void saveEdit()}>Save</button>
+              <button type="button" className="secondary" disabled={editBusy}
+                onClick={() => setEditingRow(undefined)}>Cancel</button>
+            </div>
+          </>}
+        </div>;
+      })()}
       <div className="inline"><span>Rows {start + 1}–{end} of {rows.length}</span>
         <button type="button" className="secondary" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>
         <button type="button" className="secondary" disabled={end >= rows.length} onClick={() => setPage(page + 1)}>Next</button>

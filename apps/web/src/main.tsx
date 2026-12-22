@@ -425,7 +425,11 @@ function Dashboard({ session }: { session: Session }) {
   const reportResult = viewedReport && <Panel title={`${jobLabel(viewedReport)} · ${companyLabel(viewedReport.company_id)}`}>
     <Suspense fallback={<p role="status">Opening report…</p>}>
       <ReportResult key={viewedReport.id} id={viewedReport.id} scope={`${session.user.id}:${orgId}`} label={jobLabel(viewedReport)}
-        company={companyLabel(viewedReport.company_id)} load={(signal) => exportJson(viewedReport.id, signal)} />
+        company={companyLabel(viewedReport.company_id)} load={(signal) => exportJson(viewedReport.id, signal)}
+        savePushDraft={async (collection, externalId, fields) => (await api<{ data: DraftRecord }>(session,
+          '/records' + orgQuery, { method: 'PUT', body: JSON.stringify({
+            company_id: viewedReport.company_id, collection, external_id: externalId, fields }) })).data}
+        goToPushRecords={() => navigate('push-records')} />
     </Suspense>
   </Panel>;
   return <div className={`workspace ${menu ? 'menu-open' : ''}`}>
