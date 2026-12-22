@@ -37,13 +37,20 @@ function snapshotFields(record: unknown) {
 
 type SnapshotDay = { period: { from: string; to: string }; sha256: string; records: number };
 
-export default function CloudSnapshots({ companies, jobs, submit, load, maxDays, busy }: {
+// A Tally date such as "20260909" as the ISO date pushRecordSchema requires.
+function isoDate(tallyDate: string) {
+  return /^\d{8}$/u.test(tallyDate) ? `${tallyDate.slice(0, 4)}-${tallyDate.slice(4, 6)}-${tallyDate.slice(6, 8)}` : '';
+}
+
+export default function CloudSnapshots({ companies, jobs, submit, load, maxDays, busy, savePushDraft, goToPushRecords }: {
   companies: { id: string; name: string }[];
   jobs: SnapshotJob[];
   submit: (event: FormEvent<HTMLFormElement>) => void;
   load: (id: string, signal?: AbortSignal) => Promise<unknown>;
   maxDays: number;
   busy: boolean;
+  savePushDraft?: (companyId: string, externalId: string, fields: unknown, knownGuid: string) => Promise<unknown>;
+  goToPushRecords?: () => void;
 }) {
   const [collection, setCollection] = useState<SourceCollection>('ledgers');
   const [opened, setOpened] = useState<string>();
@@ -55,6 +62,12 @@ export default function CloudSnapshots({ companies, jobs, submit, load, maxDays,
   const [exportSection, setExportSection] = useState<TransactionSection>('Bank allocations');
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
+  const [editingVoucher, setEditingVoucher] = useState(false);
+  const [editNarration, setEditNarration] = useState('');
+  const [editReference, setEditReference] = useState('');
+  const [editPostings, setEditPostings] = useState<{ ledger: string; amount: string }[]>([]);
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState('');
   const queryClient = useQueryClient();
   async function loadSnapshot(id: string, signal?: AbortSignal) {
     const payload = await load(id, signal).catch((error: unknown) => {
@@ -92,9 +105,10 @@ export default function CloudSnapshots({ companies, jobs, submit, load, maxDays,
   const activeRecord = records.length === 1 ? 0 : details;
   const fields = activeRecord === undefined ? [] : snapshotFields(records[activeRecord]);
   const sections = activeRecord === undefined || !vouchers ? undefined : transactionLines(records[activeRecord]);
-  function resetPage() { setPage(0); setDetails(undefined); }
+  function resetPage() { setPage(0); setDetails(undefined); setEditingVoucher(false); }
   function inspectRecord(ordinal: number) {
     setDetails(ordinal);
+    setEditingVoucher(false);
     requestAnimationFrame(() => {
       const detail = document.getElementById('snapshot-record-detail');
       detail?.focus();
@@ -136,6 +150,51 @@ export default function CloudSnapshots({ companies, jobs, submit, load, maxDays,
       setExportError(error instanceof Error ? error.message : 'Unable to export source lines.');
     } finally {
       setExporting(false);
+    }
+  }
+
+  const activeVoucher = vouchers && activeRecord !== undefined ? records[activeRecord] as Record<string, unknown> : undefined;
+  const stockLines = sections?.get('Stock lines') ?? [];
+  const ledgerLines = sections?.get('Ledger entries') ?? [];
+  const voucherGuid = activeVoucher ? sourceText(activeVoucher.GUID) : '';
+  const canEditVoucher = Boolean(savePushDraft && activeVoucher && voucherGuid && stockLines.length === 0 && ledgerLines.length > 0);
+  function startVoucherEdit() {
+    if (!activeVoucher) return;
+    setEditNarration(sourceText(activeVoucher.NARRATION));
+    setEditReference(sourceText(activeVoucher.REFERENCE));
+    setEditPostings(ledgerLines.map((line) =>
+      ({ ledger: line.ledger ?? sourceText(line.record.LEDGERNAME), amount: sourceText(line.record.AMOUNT) })));
+    setEditError('');
+    setEditingVoucher(true);
+  }
+  async function saveVoucherEdit() {
+    if (!activeVoucher || !savePushDraft || !snapshot) return;
+    const summary = voucherSummary(activeVoucher);
+    const date = isoDate(summary.date);
+    if (!date) { setEditError('This voucher has no usable date.'); return; }
+    if (editPostings.some(({ ledger, amount }) => !ledger.trim() || !amount.trim())) {
+      setEditError('Every posting needs both a ledger and an amount.');
+      return;
+    }
+    if (!window.confirm(`Push these changes to this ${summary.type || 'voucher'} into Tally? ` +
+      'This saves them as a draft in Push records, ready for you to push from there.')) return;
+    setEditBusy(true);
+    setEditError('');
+    try {
+      const fields = {
+        date, voucherTypeName: summary.type,
+        ...(summary.party ? { partyLedgerName: summary.party } : {}),
+        ...(editNarration.trim() ? { narration: editNarration.trim() } : {}),
+        ...(editReference.trim() ? { reference: editReference.trim() } : {}),
+        postings: editPostings.map(({ ledger, amount }) => ({ ledger: ledger.trim(), amount: amount.trim() })),
+      };
+      await savePushDraft(snapshot.company_id, voucherGuid, fields, voucherGuid);
+      setEditingVoucher(false);
+      goToPushRecords?.();
+    } catch (failure) {
+      setEditError(failure instanceof Error ? failure.message : 'Unable to save this edit.');
+    } finally {
+      setEditBusy(false);
     }
   }
 
@@ -210,11 +269,36 @@ export default function CloudSnapshots({ companies, jobs, submit, load, maxDays,
             <td>{[summary.cancelled && 'Cancelled', summary.optional && 'Optional'].filter(Boolean).join(', ') || (summary.regular ? 'Regular' : 'Unavailable')}</td>
           </> : <td>{record && typeof record === 'object' && 'NAME' in record ? sourceText(record.NAME) : ''}</td>}
           <td><button className="secondary" aria-label={`Inspect record ${ordinal + 1}`} aria-pressed={details === ordinal}
-            onClick={() => setDetails(ordinal)}>Inspect</button></td>
+            onClick={() => { setDetails(ordinal); setEditingVoucher(false); }}>Inspect</button></td>
         </tr>)}</tbody>
       </table></div> : <p>No records match these filters.</p>)}
       {activeRecord !== undefined && <div id="snapshot-record-detail" tabIndex={-1}>
         <h4>Record {activeRecord + 1}</h4>
+        {savePushDraft && vouchers && !editingVoucher && (canEditVoucher
+          ? <button type="button" className="secondary" onClick={startVoucherEdit}>Edit &amp; push</button>
+          : <p className="helper">{stockLines.length > 0
+            ? 'This voucher has inventory entries, which push does not support yet.'
+            : !voucherGuid ? 'This voucher has no GUID, so it cannot be matched back to Tally.'
+              : ledgerLines.length === 0 ? 'This voucher has no ledger entries to edit.' : ''}</p>)}
+        {editingVoucher && <div className="export-form" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+          <h5>Edit this voucher</h5>
+          <label>Narration<input value={editNarration} onChange={(event) => setEditNarration(event.target.value)} /></label>
+          <label>Reference<input value={editReference} onChange={(event) => setEditReference(event.target.value)} /></label>
+          <table><thead><tr><th scope="col">Ledger</th><th scope="col">Amount</th></tr></thead>
+            <tbody>{editPostings.map((posting, index) => <tr key={index}>
+              <td><input value={posting.ledger} onChange={(event) => setEditPostings(editPostings.map((row, rowIndex) =>
+                rowIndex === index ? { ...row, ledger: event.target.value } : row))} /></td>
+              <td><input value={posting.amount} onChange={(event) => setEditPostings(editPostings.map((row, rowIndex) =>
+                rowIndex === index ? { ...row, amount: event.target.value } : row))} /></td>
+            </tr>)}</tbody>
+          </table>
+          <p className="helper">A negative amount is a debit and a positive amount is a credit, as Tally stores it.</p>
+          {editError && <p role="alert">{editError}</p>}
+          <div className="inline">
+            <button type="button" className="primary" disabled={editBusy} onClick={() => void saveVoucherEdit()}>Save</button>
+            <button type="button" className="secondary" disabled={editBusy} onClick={() => setEditingVoucher(false)}>Cancel</button>
+          </div>
+        </div>}
         {sections && [...sections].map(([label, lines]) => <details key={label}>
           <summary>{label} ({lines.length})</summary>
           <ol>{lines.map((line) => <li key={line.path}><details>

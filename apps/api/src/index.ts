@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { additionalNativeReports, datasets, sourceCollections, voucherDetailReports, writableCollections, type SourceCollection } from '../../../packages/types/src/index.ts';
 import { maxParts, partFileName, partsFormat, uploadLimitBytes } from '../../../packages/types/src/parts.ts';
 import { openapi } from './openapi.ts';
-import { companyName, externalId, periodSchema, pushJobSchema, pushRecordSchema, pushTaskSchema, reportSchema } from '../../../packages/validation/src/index.ts';
+import { companyName, externalId, guidField, periodSchema, pushJobSchema, pushRecordSchema, pushTaskSchema, reportSchema } from '../../../packages/validation/src/index.ts';
 
 type Env = { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string; WEB_ORIGIN: string; PILOT_ALLOWED_USER_IDS?: string; PUBLIC_REGISTRATION?: string };
 
@@ -609,13 +609,20 @@ const writableCollection = z.enum(writableCollections);
 api.put('/records', async (c) => {
   const { actor, db } = c.var;
   const input = z.object({ organisation_id: identifier.optional(), company_id: identifier,
-    collection: writableCollection, external_id: externalId, fields: z.unknown() }).strict().parse(await c.req.json());
+    collection: writableCollection, external_id: externalId, fields: z.unknown(), known_guid: guidField }).strict()
+    .parse(await c.req.json());
   const org = identifier.parse(input.organisation_id ?? actor.organisation);
   await canAccessCompany(db, actor, org, input.company_id, 'push:write');
   const validated = pushRecordSchema.parse({ collection: input.collection, externalId: input.external_id, fields: input.fields });
+  // A voucher has no natural matching key the way a named master does, so Tally only alters the record this
+  // identifies instead of creating a second one when it is given that voucher's own GUID. Editing a voucher pulled
+  // from a snapshot therefore seeds it here, once, from a GUID the caller just read from Tally itself - unlike a
+  // master's tally_guid, which this endpoint never sets, since masters resolve safely by name without it.
+  const knownGuid = input.collection === 'vouchers' ? input.known_guid : undefined;
   const row = checked(await db.from('tally_record_drafts').upsert({
     organisation_id: org, company_id: input.company_id, collection: input.collection, external_id: input.external_id,
     fields: validated.fields, status: 'draft', message: null, created_by: actor.id,
+    ...(knownGuid ? { tally_guid: knownGuid } : {}),
   }, { onConflict: 'organisation_id,company_id,collection,external_id' })
     .select('id,external_id,fields,status,message,tally_guid,updated_at').single());
   return c.json({ data: row });

@@ -87,7 +87,7 @@ export const pushJobSchema = z.object({
   records: z.array(pushRecordSchema).min(1).max(50),
 }).strict();
 
-const guidField = z.string().min(1).max(100).optional();
+export const guidField = z.string().min(1).max(100).optional();
 /** A pushRecord with the Tally GUID the identity map already knows for its externalId, when it knows one. This is
  *  what the cloud API hands the connector: the connector itself never decides create vs. alter. */
 export const pushTaskSchema = z.discriminatedUnion('collection', [

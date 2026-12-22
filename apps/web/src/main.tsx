@@ -562,6 +562,11 @@ function Dashboard({ session }: { session: Session }) {
           <CloudSnapshots key={orgId} companies={companies.data?.data ?? []}
             jobs={jobs.data?.data.filter((job) => job.dataset === 'source-snapshot') ?? []} busy={busy}
             load={exportJson} maxDays={maxSnapshotDays}
+            savePushDraft={async (companyId, externalId, fields, knownGuid) => (await api<{ data: DraftRecord }>(session,
+              '/records' + orgQuery, { method: 'PUT', body: JSON.stringify({
+                organisation_id: orgId, company_id: companyId, collection: 'vouchers', external_id: externalId,
+                fields, known_guid: knownGuid }) })).data}
+            goToPushRecords={() => navigate('push-records')}
             submit={onSubmit(async (data) => {
               const days = (Date.parse(String(data.get('to'))) - Date.parse(String(data.get('from')))) / 86_400_000 + 1;
               if (data.get('collection') === 'vouchers' && !(days >= 1 && days <= maxSnapshotDays)) {
