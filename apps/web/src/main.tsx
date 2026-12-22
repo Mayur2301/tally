@@ -430,7 +430,7 @@ function Dashboard({ session }: { session: Session }) {
         company={companyLabel(viewedReport.company_id)} load={(signal) => exportJson(viewedReport.id, signal)}
         savePushDraft={async (collection, externalId, fields) => (await api<{ data: DraftRecord }>(session,
           '/records' + orgQuery, { method: 'PUT', body: JSON.stringify({
-            company_id: viewedReport.company_id, collection, external_id: externalId, fields }) })).data}
+            organisation_id: orgId, company_id: viewedReport.company_id, collection, external_id: externalId, fields }) })).data}
         goToPushRecords={() => navigate('push-records')} />
     </Suspense>
   </Panel>;
@@ -603,7 +603,7 @@ function Dashboard({ session }: { session: Session }) {
               '/records?' + new URLSearchParams({ organisation_id: orgId!, company_id: companyId, collection }))).data}
             save={async (companyId, collection, externalId, fields) => (await api<{ data: DraftRecord }>(session,
               '/records' + orgQuery, { method: 'PUT', body: JSON.stringify({
-                company_id: companyId, collection, external_id: externalId, fields }) })).data}
+                organisation_id: orgId, company_id: companyId, collection, external_id: externalId, fields }) })).data}
             push={(id) => api<{ job_id: string }>(session, `/records/${id}/push${orgQuery}`,
               { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } })}
             poll={async (id) => (await api<{ data: DraftRecord & { status: string } }>(session, `/records/${id}${orgQuery}`)).data} />
