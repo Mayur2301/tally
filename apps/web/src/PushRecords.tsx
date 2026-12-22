@@ -19,6 +19,23 @@ const templates: Record<RecordType, string> = {
   vouchers: '{\n  "date": "",\n  "voucherTypeName": "",\n  "partyLedgerName": "",\n  "narration": "",\n  "reference": "",\n  "postings": [\n    { "ledger": "", "amount": "0" },\n    { "ledger": "", "amount": "0" }\n  ]\n}',
 };
 
+// Plain-field forms for the non-voucher collections; vouchers get their own postings-table form instead.
+const simpleFieldDefs: Record<Exclude<RecordType, 'vouchers'>, { key: string; label: string; required?: boolean }[]> = {
+  ledgers: [{ key: 'name', label: 'Name', required: true }, { key: 'parent', label: 'Under group' },
+    { key: 'openingBalance', label: 'Opening balance' }, { key: 'closingBalance', label: 'Closing balance' },
+    { key: 'creditLimit', label: 'Credit limit' }, { key: 'partyGstin', label: 'GSTIN' }],
+  groups: [{ key: 'name', label: 'Name', required: true }, { key: 'parent', label: 'Under group' }],
+  'stock-items': [{ key: 'name', label: 'Name', required: true }, { key: 'parent', label: 'Under group' },
+    { key: 'baseUnits', label: 'Base unit' }, { key: 'openingBalance', label: 'Opening quantity' },
+    { key: 'openingValue', label: 'Opening value' }, { key: 'closingBalance', label: 'Closing quantity' },
+    { key: 'closingValue', label: 'Closing value' }],
+  'stock-groups': [{ key: 'name', label: 'Name', required: true }, { key: 'parent', label: 'Under group' }],
+  'cost-centres': [{ key: 'name', label: 'Name', required: true }, { key: 'parent', label: 'Under cost centre' }],
+};
+const voucherTypeOptions = ['Payment', 'Receipt', 'Journal', 'Contra'];
+type Posting = { ledger: string; amount: string };
+const blankPostings = (): Posting[] => [{ ledger: '', amount: '' }, { ledger: '', amount: '' }];
+
 export default function PushRecords({ companies, busy, run, list, save, push, poll }: {
   companies: { id: string; name: string; write_enabled?: boolean }[];
   busy: boolean;
@@ -32,6 +49,14 @@ export default function PushRecords({ companies, busy, run, list, save, push, po
   const [collection, setCollection] = useState<RecordType>('ledgers');
   const [externalId, setExternalId] = useState('');
   const [text, setText] = useState(templates.ledgers);
+  const [mode, setMode] = useState<'simple' | 'json'>('simple');
+  const [simpleValues, setSimpleValues] = useState<Record<string, string>>({});
+  const [voucherDate, setVoucherDate] = useState('');
+  const [voucherType, setVoucherType] = useState('Payment');
+  const [voucherParty, setVoucherParty] = useState('');
+  const [voucherNarration, setVoucherNarration] = useState('');
+  const [voucherReference, setVoucherReference] = useState('');
+  const [postings, setPostings] = useState<Posting[]>(blankPostings());
   const [error, setError] = useState('');
   const company = companies.find((item) => item.id === companyId) ?? companies[0];
   const records = useQuery({
@@ -41,15 +66,42 @@ export default function PushRecords({ companies, busy, run, list, save, push, po
     queryFn: () => list(company!.id, collection),
   });
 
+  function buildSimpleFields(): unknown {
+    if (collection === 'vouchers') {
+      if (!voucherDate.trim()) { setError('Give the voucher a date.'); return undefined; }
+      if (!voucherType.trim()) { setError('Give the voucher a type.'); return undefined; }
+      const filled = postings.filter((row) => row.ledger.trim() && row.amount.trim());
+      if (filled.length < 2) { setError('Add at least two postings, each with a ledger and an amount.'); return undefined; }
+      return { date: voucherDate, voucherTypeName: voucherType.trim(),
+        ...(voucherParty.trim() ? { partyLedgerName: voucherParty.trim() } : {}),
+        ...(voucherNarration.trim() ? { narration: voucherNarration.trim() } : {}),
+        ...(voucherReference.trim() ? { reference: voucherReference.trim() } : {}),
+        postings: filled.map((row) => ({ ledger: row.ledger.trim(), amount: row.amount.trim() })) };
+    }
+    const defs = simpleFieldDefs[collection];
+    const missing = defs.find((def) => def.required && !simpleValues[def.key]?.trim());
+    if (missing) { setError(`Give this record a ${missing.label.toLowerCase()}.`); return undefined; }
+    const fields: Record<string, string> = {};
+    for (const def of defs) if (simpleValues[def.key]?.trim()) fields[def.key] = simpleValues[def.key]!.trim();
+    return fields;
+  }
+
   async function saveDraft() {
     setError('');
     let fields: unknown;
-    try { fields = JSON.parse(text); }
-    catch { setError('Fields must be valid JSON.'); return; }
+    if (mode === 'json') {
+      try { fields = JSON.parse(text); }
+      catch { setError('Fields must be valid JSON.'); return; }
+    } else {
+      fields = buildSimpleFields();
+      if (fields === undefined) return;
+    }
     if (!externalId.trim()) { setError('Give this record an ID — any text you choose, used to match it on a repeat push.'); return; }
     await run(async () => {
       await save(company!.id, collection, externalId.trim(), fields);
       await records.refetch();
+      setSimpleValues({}); setVoucherDate(''); setVoucherParty(''); setVoucherNarration('');
+      setVoucherReference(''); setPostings(blankPostings());
     });
   }
   async function pushDraft(id: string) {
@@ -80,11 +132,49 @@ export default function PushRecords({ companies, busy, run, list, save, push, po
       <label>Record type<select value={collection} onChange={(event) => {
         const next = event.target.value as RecordType;
         setCollection(next); setText(templates[next]); setExternalId('');
+        setSimpleValues({}); setVoucherDate(''); setVoucherParty(''); setVoucherNarration('');
+        setVoucherReference(''); setPostings(blankPostings());
       }}>{recordTypes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
       <label>Record ID<input value={externalId} onChange={(event) => setExternalId(event.target.value)}
         placeholder="e.g. ZZ-TEST-1 — reused to alter the same record later" /></label>
     </div>
-    <label>Fields (JSON)<textarea rows={8} value={text} onChange={(event) => setText(event.target.value)} /></label>
+    <div className="export-form">
+      <label><input type="radio" name="push-mode" checked={mode === 'simple'}
+        onChange={() => setMode('simple')} /> Simple form</label>
+      <label><input type="radio" name="push-mode" checked={mode === 'json'}
+        onChange={() => setMode('json')} /> Advanced (JSON)</label>
+    </div>
+    {mode === 'json'
+      ? <label>Fields (JSON)<textarea rows={8} value={text} onChange={(event) => setText(event.target.value)} /></label>
+      : collection === 'vouchers'
+        ? <>
+          <div className="export-form">
+            <label>Date<input type="date" value={voucherDate} onChange={(event) => setVoucherDate(event.target.value)} /></label>
+            <label>Voucher type<input list="voucher-types" value={voucherType}
+              onChange={(event) => setVoucherType(event.target.value)} />
+              <datalist id="voucher-types">{voucherTypeOptions.map((type) => <option key={type} value={type} />)}</datalist></label>
+            <label>Party ledger<input value={voucherParty} onChange={(event) => setVoucherParty(event.target.value)} /></label>
+            <label>Narration<input value={voucherNarration} onChange={(event) => setVoucherNarration(event.target.value)} /></label>
+            <label>Reference<input value={voucherReference} onChange={(event) => setVoucherReference(event.target.value)} /></label>
+          </div>
+          <table><thead><tr><th scope="col">Ledger</th><th scope="col">Amount</th><th scope="col"></th></tr></thead>
+            <tbody>{postings.map((row, index) => <tr key={index}>
+              <td><input value={row.ledger} onChange={(event) => setPostings((prev) =>
+                prev.map((item, idx) => idx === index ? { ...item, ledger: event.target.value } : item))} /></td>
+              <td><input value={row.amount} onChange={(event) => setPostings((prev) =>
+                prev.map((item, idx) => idx === index ? { ...item, amount: event.target.value } : item))} /></td>
+              <td>{postings.length > 2 && <button type="button" className="secondary"
+                onClick={() => setPostings((prev) => prev.filter((_, idx) => idx !== index))}>Remove</button>}</td>
+            </tr>)}</tbody></table>
+          <button type="button" className="secondary" onClick={() => setPostings((prev) => [...prev, { ledger: '', amount: '' }])}>
+            Add posting</button>
+          <p className="helper">A negative amount is a debit and a positive amount is a credit, as Tally stores it.</p>
+        </>
+        : <div className="export-form">{simpleFieldDefs[collection].map((def) => <label key={def.key}>
+          {def.label}{def.required ? ' *' : ''}
+          <input value={simpleValues[def.key] ?? ''}
+            onChange={(event) => setSimpleValues((prev) => ({ ...prev, [def.key]: event.target.value }))} />
+        </label>)}</div>}
     {error && <p role="alert">{error}</p>}
     <button className="primary" disabled={busy} onClick={() => void saveDraft()}>Save draft</button>
 
