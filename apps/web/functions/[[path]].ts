@@ -77,10 +77,15 @@ async function downloadInstaller({ request, env }: Context, url: URL) {
       await reader?.cancel();
     },
   });
+  const totalSize = manifest.parts.reduce((total, size) => total + size, 0);
   return new Response(stream, { headers: {
     'Content-Type': 'application/octet-stream',
     'Content-Disposition': 'attachment; filename="' + manifest.name + '"',
-    'X-Installer-Size': String(manifest.parts.reduce((total, size) => total + size, 0)),
+    // A declared length lets the browser detect a connection that drops mid-download instead of silently
+    // saving a short, corrupted file — important on a slow or proxied connection, where that otherwise shows
+    // no error at all until the installer's own integrity check fails.
+    'Content-Length': String(totalSize),
+    'X-Installer-Size': String(totalSize),
     'Cache-Control': 'private, no-store',
     'X-Content-Type-Options': 'nosniff',
   } });
