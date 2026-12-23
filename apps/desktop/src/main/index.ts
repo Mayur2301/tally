@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, safeStorage } from 'electron';
+import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, net, safeStorage } from 'electron';
 import updater from 'electron-updater';
 import { readFile, writeFile, rename, mkdtemp, rm } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
@@ -93,8 +93,12 @@ async function request(path: string, body?: unknown, binary?: Uint8Array, lease?
     headers.set('Content-Type', 'application/json');
     payload = JSON.stringify(body);
   }
+  // net.fetch (Chromium's own network stack) is used here instead of the plain global fetch (Node's undici) because
+  // it picks up the operating system's configured proxy automatically, the same way a browser or PowerShell's
+  // Invoke-WebRequest does — undici does not, which left the connector unable to reach the cloud at all on a
+  // hosted/cloud Tally server that only allows outbound internet through a proxy.
   // An upload of several MiB on a slow connection needs longer than a status call.
-  const result = await fetch(new URL('/api/v1/connector' + path, stored.settings.api), {
+  const result = await net.fetch(new URL('/api/v1/connector' + path, stored.settings.api).toString(), {
     method: 'POST', headers, body: payload, redirect: 'error', signal: AbortSignal.timeout(binary ? 120_000 : 45_000),
   });
   if (!result.ok) throw new CloudError(result.status);
