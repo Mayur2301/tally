@@ -24,11 +24,14 @@ type Backend = {
   failed: URL[];
   existing?: { object_path: string; expires_at: string };
   signed: string[][];
+  createdBy: string;
+  queuedExports: { p_params: unknown }[];
 };
 
 /** A synthetic Supabase for the connector's upload routes: it records what is stored and how the job was updated. */
 function backend(t: { after: (callback: () => void) => void }, parameters: Record<string, unknown>): Backend {
-  const state: Backend = { parameters, stored: new Map(), bodies: new Map(), completions: [], failed: [], signed: [] };
+  const state: Backend = { parameters, stored: new Map(), bodies: new Map(), completions: [], failed: [], signed: [],
+    createdBy: crypto.randomUUID(), queuedExports: [] };
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async (input, init) => {
@@ -45,12 +48,19 @@ function backend(t: { after: (callback: () => void) => void }, parameters: Recor
         return new Response(null, { status: 204 });
       }
       return Response.json(url.searchParams.get('select')?.includes('parameters')
-        ? [{ company_id: org, parameters: state.parameters }] : [{ tally_companies: { name: 'Synthetic & Co' } }]);
+        ? [{ company_id: org, created_by: state.createdBy, parameters: state.parameters }] : [{ tally_companies: { name: 'Synthetic & Co' } }]);
     }
     if (url.pathname.endsWith('/update_tally_job')) {
       const action = JSON.parse(String(init?.body));
       if (action.p_status === 'completed') state.completions.push(action);
       return Response.json(true);
+    }
+    if (url.pathname.endsWith('/upsert_tally_identity')) return Response.json(null);
+    if (url.pathname.endsWith('/tally_record_drafts')) return Response.json([]);
+    if (url.pathname.endsWith('/queue_tally_export')) {
+      const action = JSON.parse(String(init?.body));
+      state.queuedExports.push(action);
+      return Response.json(crypto.randomUUID());
     }
     if (url.pathname === '/storage/v1/object/list/tally-exports') {
       const { prefix, search } = JSON.parse(String(init?.body));
@@ -225,6 +235,26 @@ test('a voucher range is queued for up to 31 days, and only for a connector that
     version = newer;
     assert.equal((await capture('2026-09-09', '2026-09-11')).status, 202, newer);
   }
+});
+
+test('a completed push queues a fresh snapshot of only what actually changed, as a resync', async (t) => {
+  const state = backend(t, { push: { records: [
+    { externalId: 'erp-1', collection: 'ledgers' },
+    { externalId: 'erp-2', collection: 'vouchers', fields: { date: '2026-09-10' } },
+    { externalId: 'erp-3', collection: 'ledgers' },
+  ] } });
+  const outcomes = [
+    { externalId: 'erp-1', outcome: 'created', guid: 'guid-1' },
+    { externalId: 'erp-2', outcome: 'altered', guid: 'guid-2' },
+    { externalId: 'erp-3', outcome: 'exception', message: 'Tally rejected it' },
+  ];
+  const done = await connector('result', JSON.stringify(outcomes));
+  assert.equal(done.status, 204, await done.text());
+  assert.equal(state.queuedExports.length, 2, 'only the changed collections are resynced, not the rejected one');
+  assert.deepEqual(state.queuedExports.map((call) => call.p_params),
+    [{ dataset: 'source-snapshot', collection: 'ledgers' },
+      { dataset: 'source-snapshot', collection: 'vouchers', period: { from: '2026-09-10', to: '2026-09-10' } }]);
+  assert.ok(state.queuedExports.every((call) => (call as unknown as { p_actor: string }).p_actor === state.createdBy));
 });
 
 test('a failure that would repeat is reported without retry and the job is not offered again', async (t) => {

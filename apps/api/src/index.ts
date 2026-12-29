@@ -398,7 +398,7 @@ api.post('/connector/jobs/:id/result', async (c) => {
   const id = identifier.parse(c.req.param('id'));
   const lease = identifier.parse(c.req.header('X-Lease-Id'));
   const args = { p_device: actor.id, p_job: id, p_lease: lease };
-  const job = checked(await db.from('extraction_jobs').select('company_id,parameters').eq('id', id).eq('device_id', actor.id).maybeSingle());
+  const job = checked(await db.from('extraction_jobs').select('company_id,created_by,parameters').eq('id', id).eq('device_id', actor.id).maybeSingle());
   if (!job) fail(404, 'Job unavailable');
   const format = formatSchema.parse(job.parameters.dataset || job.parameters.push ? 'json' : job.parameters.format ?? 'xlsx');
   const contentType = formats[format];
@@ -432,16 +432,31 @@ api.post('/connector/jobs/:id/result', async (c) => {
   if (job.parameters.push) {
     // Best-effort: a failure here only means a later push re-resolves this externalId from Tally's own duplicate
     // detection (REMOTEID) instead of the cached identity, not that any data is lost or duplicated.
-    const collectionOf = new Map((job.parameters.push.records as { externalId: string; collection: string }[])
-      .map((record) => [record.externalId, record.collection]));
+    const pushedRecords = job.parameters.push.records as
+      { externalId: string; collection: string; fields?: { date?: string } }[];
+    const collectionOf = new Map(pushedRecords.map((record) => [record.externalId, record.collection]));
+    const voucherDateOf = new Map(pushedRecords.map((record) => [record.externalId, record.fields?.date]));
     const outcomes = parseJson(data) as { externalId: string; outcome: string; guid?: string; masterId?: string; message?: string }[];
+    // Collections that actually changed in Tally this push, so a fresh snapshot of just those is queued below -
+    // otherwise the dashboard/API would keep showing whatever an earlier snapshot captured until someone happens
+    // to re-fetch it, even though the record just written is already stale the moment Tally applies it. Vouchers
+    // need a date range rather than a bare collection, so their affected days are tracked separately.
+    const resyncCollections = new Set<string>();
+    const resyncVoucherDates = new Set<string>();
     for (const outcome of outcomes) {
-      if ((outcome.outcome === 'created' || outcome.outcome === 'altered') && outcome.guid) {
-        try {
-          await db.rpc('upsert_tally_identity', { p_org: actor.organisation, p_company: job.company_id,
-            p_collection: collectionOf.get(outcome.externalId), p_external_id: outcome.externalId,
-            p_guid: outcome.guid, p_master_id: outcome.masterId ?? null });
-        } catch { /* see comment above: a future push falls back to Tally's own REMOTEID duplicate detection */ }
+      if (outcome.outcome === 'created' || outcome.outcome === 'altered') {
+        const collection = collectionOf.get(outcome.externalId);
+        if (collection === 'vouchers') {
+          const date = voucherDateOf.get(outcome.externalId);
+          if (date) resyncVoucherDates.add(date);
+        } else if (collection) resyncCollections.add(collection);
+        if (outcome.guid) {
+          try {
+            await db.rpc('upsert_tally_identity', { p_org: actor.organisation, p_company: job.company_id,
+              p_collection: collection, p_external_id: outcome.externalId,
+              p_guid: outcome.guid, p_master_id: outcome.masterId ?? null });
+          } catch { /* see comment above: a future push falls back to Tally's own REMOTEID duplicate detection */ }
+        }
       }
       // Best-effort, same reasoning: if this update is lost, the dashboard draft simply stays 'pushing' until the
       // caller checks the job directly, rather than any outcome being lost.
@@ -451,6 +466,23 @@ api.post('/connector/jobs/:id/result', async (c) => {
           message: outcome.message ?? null, tally_guid: outcome.guid ?? null, job_id: null,
         }).eq('organisation_id', actor.organisation).eq('company_id', job.company_id)
           .eq('collection', collectionOf.get(outcome.externalId)).eq('external_id', outcome.externalId);
+      } catch { /* see comment above */ }
+    }
+    // Best-effort auto re-sync: queue the same export the dashboard's own "capture snapshot" button would, so the
+    // next snapshot already reflects this push. A failure here (e.g. monthly export limit reached) only means the
+    // caller falls back to the manual snapshot button, same as before this existed - never a reason to fail the job.
+    for (const collection of resyncCollections) {
+      try {
+        await db.rpc('queue_tally_export', { p_org: actor.organisation, p_company: job.company_id,
+          p_actor: job.created_by, p_key: `push-resync:${id}:${collection}`,
+          p_params: { dataset: 'source-snapshot', collection } });
+      } catch { /* see comment above */ }
+    }
+    for (const date of resyncVoucherDates) {
+      try {
+        await db.rpc('queue_tally_export', { p_org: actor.organisation, p_company: job.company_id,
+          p_actor: job.created_by, p_key: `push-resync:${id}:vouchers:${date}`,
+          p_params: { dataset: 'source-snapshot', collection: 'vouchers', period: { from: date, to: date } } });
       } catch { /* see comment above */ }
     }
   }
