@@ -64,6 +64,9 @@ function App() {
       </form>}
     </section>
     <section><h2>Tally companies</h2>
+      <p className="muted">Working with more than one company? This connector can only see companies that are currently open in Tally.
+        In Tally, go to F1 (Help) → Settings → Startup, turn on "Load companies on startup", and select every company you want.
+        They will then open together automatically each time Tally starts, so you never have to load them manually.</p>
       <div className="actions"><button className="secondary" disabled={busy} onClick={() => void run(async () => {
         const names = await connector.discover(); setCompanies(names); setSelected((current) => current.filter((name) => names.includes(name)));
         setMessage(names.length ? '' : 'Tally is reachable. Open a company to continue.');
