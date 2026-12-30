@@ -173,11 +173,16 @@ async function execute(job: Job) {
     // the same way on every attempt, so the service is told not to retry it.
     const retry = !(error instanceof RefusedRequest || error instanceof PermanentError);
     const reason = (error instanceof Error ? error.message : 'unknown error').replace(/[^\x20-\x7e]/gu, ' ').trim().replace(/\.+$/u, '');
-    log(`Cloud ${push ? 'push' : 'export'} failed (${label}): ${reason.length > 400 ? reason.slice(0, 397) + '...' : reason}. ` +
+    const message = reason.length > 400 ? reason.slice(0, 397) + '...' : reason;
+    log(`Cloud ${push ? 'push' : 'export'} failed (${label}): ${message}. ` +
       (retry ? 'The service may retry it.' : 'It was not retried because it would fail again.'));
-    await request(path + '/fail', retry ? claim : { ...claim, retry: false }).catch(async (failure: unknown) => {
-      // A cloud API that predates the retry field rejects it. Report the failure as before so the job does not stay leased.
-      if (!retry && failure instanceof CloudError && failure.status === 400) await request(path + '/fail', claim).catch(() => undefined);
+    const body = retry ? { ...claim, message } : { ...claim, retry: false, message };
+    await request(path + '/fail', body).catch(async (failure: unknown) => {
+      // A cloud API that predates the retry/message fields rejects the unknown ones. Report the failure as before so
+      // the job does not stay leased, falling back one field at a time until something this cloud API accepts works.
+      if (failure instanceof CloudError && failure.status === 400) {
+        await request(path + '/fail', retry ? claim : { ...claim, retry: false }).catch(() => undefined);
+      }
     });
     return false;
   } finally {

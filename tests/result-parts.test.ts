@@ -22,6 +22,8 @@ type Backend = {
   bodies: Map<string, Uint8Array>;
   completions: { p_status: string; p_path?: string }[];
   failed: URL[];
+  failedPatchBodies: { status: string; message?: string }[];
+  failedUpdates: { p_status: string; p_message?: string | null }[];
   existing?: { object_path: string; expires_at: string };
   signed: string[][];
   createdBy: string;
@@ -30,8 +32,8 @@ type Backend = {
 
 /** A synthetic Supabase for the connector's upload routes: it records what is stored and how the job was updated. */
 function backend(t: { after: (callback: () => void) => void }, parameters: Record<string, unknown>): Backend {
-  const state: Backend = { parameters, stored: new Map(), bodies: new Map(), completions: [], failed: [], signed: [],
-    createdBy: crypto.randomUUID(), queuedExports: [] };
+  const state: Backend = { parameters, stored: new Map(), bodies: new Map(), completions: [], failed: [],
+    failedPatchBodies: [], failedUpdates: [], signed: [], createdBy: crypto.randomUUID(), queuedExports: [] };
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async (input, init) => {
@@ -45,6 +47,7 @@ function backend(t: { after: (callback: () => void) => void }, parameters: Recor
     if (url.pathname.endsWith('/extraction_jobs')) {
       if (init?.method === 'PATCH') {
         state.failed.push(url);
+        state.failedPatchBodies.push(JSON.parse(String(init.body)));
         return new Response(null, { status: 204 });
       }
       return Response.json(url.searchParams.get('select')?.includes('parameters')
@@ -53,6 +56,7 @@ function backend(t: { after: (callback: () => void) => void }, parameters: Recor
     if (url.pathname.endsWith('/update_tally_job')) {
       const action = JSON.parse(String(init?.body));
       if (action.p_status === 'completed') state.completions.push(action);
+      if (action.p_status === 'failed') state.failedUpdates.push(action);
       return Response.json(true);
     }
     if (url.pathname.endsWith('/upsert_tally_identity')) return Response.json(null);
@@ -259,9 +263,12 @@ test('a completed push queues a fresh snapshot of only what actually changed, as
 
 test('a failure that would repeat is reported without retry and the job is not offered again', async (t) => {
   const state = backend(t, { dataset: 'sales', period: { from: '2026-09-01', to: '2026-09-30' } });
-  assert.equal((await connector('fail', JSON.stringify({ lease_id: lease }))).status, 204);
+  assert.equal((await connector('fail', JSON.stringify({ lease_id: lease, message: 'Tally timed out' }))).status, 204);
   assert.equal(state.failed.length, 0, 'an ordinary failure keeps its retries');
-  const refused = await connector('fail', JSON.stringify({ lease_id: lease, retry: false }));
+  // The reason reaches the job row either way, so the dashboard can show it instead of a bare "failed" status -
+  // e.g. the company-not-open message a multi-company setup runs into when it isn't fully loaded in Tally.
+  assert.deepEqual(state.failedUpdates.at(-1), { p_device: device, p_job: job, p_lease: lease, p_status: 'failed', p_message: 'Tally timed out' });
+  const refused = await connector('fail', JSON.stringify({ lease_id: lease, retry: false, message: '"Wrong Co" is not currently open in Tally' }));
   assert.equal(refused.status, 204);
   assert.equal(state.failed.length, 1);
   const [update] = state.failed;
@@ -270,6 +277,7 @@ test('a failure that would repeat is reported without retry and the job is not o
   assert.equal(update?.searchParams.get('device_id'), 'eq.' + device);
   assert.equal(update?.searchParams.get('status'), 'eq.pending');
   assert.equal(update?.searchParams.get('lease_id'), 'is.null');
+  assert.equal(state.failedPatchBodies.at(-1)?.message, '"Wrong Co" is not currently open in Tally');
   assert.equal((await connector('fail', JSON.stringify({ lease_id: lease, retry: 'no' }))).status, 400);
 });
 

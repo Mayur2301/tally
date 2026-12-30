@@ -292,14 +292,15 @@ api.post('/connector/jobs/:id/progress', async (c) => {
 });
 api.post('/connector/jobs/:id/fail', async (c) => {
   const { db, actor } = c.var;
-  const { lease_id, retry } = z.object({ lease_id: identifier, retry: z.boolean().optional() }).strict().parse(await c.req.json());
+  const { lease_id, retry, message } = z.object({ lease_id: identifier, retry: z.boolean().optional(),
+    message: z.string().max(500).optional() }).strict().parse(await c.req.json());
   const id = identifier.parse(c.req.param('id'));
   if (!checked(await db.rpc('update_tally_job', {
-    p_device: actor.id, p_job: id, p_lease: lease_id, p_status: 'failed',
+    p_device: actor.id, p_job: id, p_lease: lease_id, p_status: 'failed', p_message: message ?? null,
   }))) fail(409, 'Job lease unavailable');
   // The connector reports a failure that would repeat, such as dates Tally refuses, so the job is not offered again.
   if (retry === false) {
-    checked(await db.from('extraction_jobs').update({ status: 'failed' })
+    checked(await db.from('extraction_jobs').update({ status: 'failed', ...(message && { message }) })
       .eq('id', id).eq('device_id', actor.id).eq('status', 'pending').is('lease_id', null));
   }
   return c.body(null, 204);
@@ -703,7 +704,7 @@ api.post('/records/:id/push', async (c) => {
 
 async function getPushJob(db: Db, actor: Actor, org: string, id: string) {
   await membership(db, actor, org, 'push:write');
-  const job = checked(await db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts')
+  const job = checked(await db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts,message')
     .eq('id', id).eq('organisation_id', org).eq('operation', 'push-records').maybeSingle());
   if (!job) fail(404, 'Job unavailable');
   await canAccessCompany(db, actor, org, job.company_id, 'push:write');
@@ -720,7 +721,7 @@ api.get('/push/jobs/:id', async (c) => {
 
 async function getJob(db: Db, actor: Actor, org: string, id: string) {
   await membership(db, actor, org, 'exports:read');
-  const job = checked(await db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts,parameters')
+  const job = checked(await db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts,message,parameters')
     .eq('id', id).eq('organisation_id', org).maybeSingle());
   if (!job) fail(404, 'Job unavailable');
   const { parameters, ...summary } = job;
@@ -741,7 +742,7 @@ api.get('/jobs', async (c) => {
   const company = identifier.optional().parse(c.req.query('company_id'));
   const sourceOnly = c.req.query('dataset') === 'source-snapshot';
   if (sourceOnly && role !== 'owner') fail(403, 'Workspace owner access required');
-  let query = db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts,parameters').eq('organisation_id', org);
+  let query = db.from('extraction_jobs').select('id,company_id,status,created_at,expires_at,attempts,message,parameters').eq('organisation_id', org);
   if (company) query = query.eq('company_id', company);
   if (sourceOnly) query = query.eq('parameters->>dataset', 'source-snapshot');
   if (role === 'member') {

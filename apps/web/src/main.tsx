@@ -76,7 +76,8 @@ const inventoryReports = [
 type Organisation = { role: string; organisations: { id: string; name: string } };
 type Company = { id: string; name: string; device_id: string; write_enabled?: boolean };
 type Job = { id: string; company_id: string; status: string; created_at: string; attempts: number; output_format?: string; dataset?: string;
-  collection?: import('../../../packages/types/src/index.ts').SourceCollection; period?: { from: string; to: string } | null };
+  collection?: import('../../../packages/types/src/index.ts').SourceCollection; period?: { from: string; to: string } | null;
+  message?: string | null };
 const maxSnapshotDays = 31;
 const tallySourceStatus = {
   reachable: 'Tally XML reachable', 'no-company': 'Tally reachable, no company open',
@@ -121,8 +122,8 @@ function Panel({ title, children }: { title: string; children: ReactNode }) {
   return <section className="panel"><h2>{title}</h2>{children}</section>;
 }
 
-function Status({ status }: { status: string }) {
-  return <span className={`status status-${status}`}>{status}</span>;
+function Status({ status, message }: { status: string; message?: string | null }) {
+  return <span className={`status status-${status}`} title={message ?? undefined}>{status}</span>;
 }
 
 function useConnectorRelease() {
@@ -412,7 +413,8 @@ function Dashboard({ session }: { session: Session }) {
       <tbody>{visibleJobs.map((job) => <tr key={job.id}><td>{companyLabel(job.company_id)}</td>
       <td>{jobLabel(job)}</td>
       <td>{job.period ? `${job.period.from} to ${job.period.to}` : '—'}</td>
-      <td>{formatDate(job.created_at)}</td><td><Status status={job.status} /></td>
+      <td>{formatDate(job.created_at)}</td><td><Status status={job.status} message={job.message} />
+        {job.status === 'failed' && job.message && <div className="hint">{job.message}</div>}</td>
       <td>{job.status === 'completed' ? <div className="inline">
         {job.output_format === 'xlsx' && <button className="text-button" onClick={() => viewWorkbook(job)}>View synced data</button>}
         {isReport(job) && <button className="text-button" onClick={() => {

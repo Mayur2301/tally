@@ -434,10 +434,19 @@ export class TallyClient {
     return rows.map((row) => ({ name: companyName.parse(required(row.NAME ?? row['@_NAME'], 'company name')) }));
   }
 
+  /**
+   * Tally's XML gateway only ever sees the companies currently loaded into that running Tally session - never the
+   * full list on disk (that list is read by Tally's own UI directly from its data folder, not exposed over XML).
+   * So a company that exists but is not open right now looks identical, from here, to one that was never created:
+   * the distinct, actionable message below is the most this interface can tell the caller either way.
+   */
   private async companySelection(name: string) {
     const company = companyName.parse(name);
     const matches = (await this.companies()).filter((item) => item.name === company);
-    if (matches.length !== 1) throw new Error('Choose a uniquely named company loaded in Tally');
+    if (matches.length === 0) {
+      throw new Error(`"${company}" is not currently open in Tally. Open it (Alt+F3) alongside your other companies, without closing them, and try again.`);
+    }
+    if (matches.length > 1) throw new Error(`More than one open company in Tally is named "${company}". Company names must be unique.`);
     return `<SVCURRENTCOMPANY TYPE="String">${escapeXml(company)}</SVCURRENTCOMPANY>`;
   }
 

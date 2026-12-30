@@ -29,7 +29,7 @@ test('extracts, reconciles and exports a synthetic company over HTTP', async (t)
   t.after(() => server.close());
   const client = await start(server);
   assert.deepEqual(await client.companies(), [{ name: 'Synthetic & Co' }]);
-  await assert.rejects(client.extract('Wrong company', period), /uniquely named/);
+  await assert.rejects(client.extract('Wrong company', period), /not currently open in Tally/);
   const extract = await client.extract('Synthetic & Co', period);
   for (const dataset of ['receipts','ledgers'] as const) {
     const { data } = await client.dataset('Synthetic & Co', dataset, period);

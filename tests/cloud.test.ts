@@ -25,6 +25,7 @@ test('applies migration and exercises pairing, tenant bounds, quotas and lease f
   await db.exec(await readFile(new URL('../supabase/migrations/202612080002_cloud_source_snapshots.sql', import.meta.url), 'utf8'));
   await db.exec(await readFile(new URL('../supabase/migrations/202612190001_push_records.sql', import.meta.url), 'utf8'));
   await db.exec(await readFile(new URL('../supabase/migrations/202612210001_record_drafts.sql', import.meta.url), 'utf8'));
+  await db.exec(await readFile(new URL('../supabase/migrations/202612300001_job_message.sql', import.meta.url), 'utf8'));
   const scalar = async <T,>(sql: string, args: unknown[] = []) =>
     (await db.query<{ result: T }>(sql, args)).rows[0]?.result;
   assert.equal(await scalar("select public.consume_tally_rate('synthetic',1) result"), true);
