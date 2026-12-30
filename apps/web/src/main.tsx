@@ -303,6 +303,8 @@ function Dashboard({ session }: { session: Session }) {
     queryFn: () => api<List<Ticket>>(session, '/admin/support') });
   const adminOps = useQuery({ queryKey: ['admin-operations', session.user.id], enabled: !!profile.data?.platform_admin && page === 'admin',
     queryFn: () => api<{ data: { jobs: Job[]; active_devices: number; retained_exports: number; settings: { export_retention_hours: number } } }>(session, '/admin/operations') });
+  const adminRelease = useQuery({ queryKey: ['connector-release', 'admin'], enabled: !!profile.data?.platform_admin && page === 'admin',
+    queryFn: () => api<{ data: { version: string; url: string; published_at: string } | null }>(session, '/connector-release') });
   const previewStatus = jobs.data?.data.find((job) => job.id === previewJob)?.status;
   const previewResult = useQuery({
     queryKey: ['preview', session.user.id, orgId, previewJob], enabled: !!previewJob && previewStatus === 'completed' && page === 'exports',
@@ -938,13 +940,18 @@ function Dashboard({ session }: { session: Session }) {
             <button className="primary" disabled={busy}>Publish</button></form>
         </Panel>
         <Panel title="Publish connector download">
-          <form className="inline" onSubmit={onSubmit(async (data) => {
+          {adminRelease.data?.data
+            ? <p>Customers currently download <strong>v{adminRelease.data.data.version}</strong>, published {formatDate(adminRelease.data.data.published_at)}.</p>
+            : <p>No connector version has been published yet — customers can't download one.</p>}
+          <form className="inline" key={adminRelease.data?.data?.version ?? 'none'} onSubmit={onSubmit(async (data) => {
             await api(session, '/admin/software-versions', { method: 'POST', body: JSON.stringify({ version: data.get('version'), url: data.get('url') }) });
-            await cache.invalidateQueries({ queryKey: ['connector-release'] });
-            setNotice('Connector download updated');
-          })}><label>Version<input name="version" placeholder="1.0.0" required /></label><label>Installer URL<input name="url" type="url" required /></label>
-            <button className="primary" disabled={busy}>Publish link</button></form>
+            await Promise.all([cache.invalidateQueries({ queryKey: ['connector-release'] }), adminRelease.refetch()]);
+            setNotice('Connector download updated — customers will now get this version');
+          })}><label>New version<input name="version" placeholder="1.0.0" required /></label>
+            <label>Installer URL<input name="url" type="url" required defaultValue={adminRelease.data?.data?.url} /></label>
+            <button className="primary" disabled={busy}>Make this the live download</button></form>
         </Panel>
+
         <Panel title="Plan limits and pricing">
           {adminPlans.data?.data.map((plan) => <form key={plan.id} className="plan-form export-form" onSubmit={onSubmit(async (data) => {
             await api(session, '/admin/plans/' + plan.id, { method: 'POST', body: JSON.stringify({
