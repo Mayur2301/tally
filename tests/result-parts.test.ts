@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import worker from '../apps/api/src/index.ts';
 import { PermanentError, readJson, type JsonJob } from '../apps/desktop/src/main/read-json.ts';
 import { RefusedRequest, TallyClient } from '../packages/tally-engine/src/index.ts';
-import { joinParts, partFileName, partsFormat, splitIntoParts, uploadLimitBytes, type PartsIndex } from '../packages/types/src/parts.ts';
+import { joinBytes, joinParts, partFileName, partsFormat, splitIntoParts, uploadLimitBytes, type PartsIndex } from '../packages/types/src/parts.ts';
 import { fixture, periodResponse, requestText, requestedDay, voucherCollection, voucherTypeCollection } from './mock-tally.ts';
 
 const env = { WEB_ORIGIN: 'https://workspace.example', SUPABASE_URL: 'https://supabase.synthetic.example', SUPABASE_SERVICE_ROLE_KEY: 'synthetic-key' };
@@ -75,10 +75,15 @@ function backend(t: { after: (callback: () => void) => void }, parameters: Recor
     if (url.pathname.startsWith('/storage/v1/object/tally-exports/')) {
       const path = decodeURIComponent(url.pathname.slice('/storage/v1/object/tally-exports/'.length));
       assert.ok(path.startsWith(`${org}/${job}/`), path);
+      const name = path.slice(`${org}/${job}/`.length);
+      // A GET downloads a part already stored, to put a byte-chunked snapshot back together for verification.
+      if (!init?.method || init.method === 'GET') {
+        const bytes = state.bodies.get(name);
+        return bytes ? new Response(bytes.slice()) : new Response(null, { status: 404 });
+      }
       const body = init?.body;
       const bytes = body instanceof ArrayBuffer ? new Uint8Array(body) : body instanceof Uint8Array ? body
         : new TextEncoder().encode(String(body));
-      const name = path.slice(`${org}/${job}/`.length);
       state.stored.set(name, bytes.byteLength);
       state.bodies.set(name, bytes);
       return Response.json({ Key: 'saved' });
@@ -478,4 +483,100 @@ test('a day of vouchers too large for one upload is a permanent failure, and a l
     parameters: { dataset: 'source-snapshot', collection: 'vouchers', period: { from: '2026-08-01', to: '2026-09-15' } } },
   tally, () => assert.fail('Nothing is uploaded for a range that is refused')),
   (error: unknown) => error instanceof RefusedRequest && /at most 31 days/u.test(error.message));
+});
+
+test('a master collection too large for one upload is split into opaque byte parts and reconstructed byte-for-byte', async (t) => {
+  const sourceXml = (records: string) => '<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER>' +
+    '<BODY><DATA><COLLECTION>' + records + '</COLLECTION></DATA></BODY></ENVELOPE>';
+  // Several thousand ledgers, each with every field, is the real case this guards: the mock stands in with fewer,
+  // larger records to reach the same total size without a slow test.
+  const filler = 'x'.repeat(500_000);
+  const ledgers = Array.from({ length: 20 }, (_, number) =>
+    `<LEDGER NAME="Ledger ${number}"><NAME TYPE="String">Ledger ${number}</NAME><PARENT TYPE="String">Sundry Debtors</PARENT>` +
+    `<LEDGERCONTACT TYPE="String">${filler}</LEDGERCONTACT></LEDGER>`).join('');
+  const server = createServer(async (request, response) => {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = requestText(chunks);
+    if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
+    return response.end(sourceXml(ledgers));
+  }).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const tally = new TallyClient('127.0.0.1', address.port);
+  const state = backend(t, { dataset: 'source-snapshot', collection: 'ledgers' });
+  const expected = await tally.sourceSnapshot('Synthetic & Co', 'ledgers');
+  assert.ok(Buffer.byteLength(JSON.stringify(expected)) > uploadLimitBytes, 'the snapshot must not fit one upload for this test to be meaningful');
+  const spec: JsonJob = { company: 'Synthetic & Co', parameters: { dataset: 'source-snapshot', collection: 'ledgers' } };
+  const uploaded: number[] = [];
+  const read = await readJson(spec, tally, async (part, number) => {
+    uploaded.push(number);
+    const stored = await connector(`parts/${number}`, part);
+    assert.equal(stored.status, 204, await stored.text());
+  });
+  assert.ok(read);
+  assert.ok(read.parts >= 2, `a snapshot of this size needs several parts, got ${read.parts}`);
+  assert.deepEqual(uploaded, Array.from({ length: read.parts }, (_, offset) => offset + 1));
+  assert.ok(read.bytes.byteLength < 2048, 'only the index is uploaded as the result');
+  const index = JSON.parse(new TextDecoder().decode(read.bytes)) as PartsIndex;
+  assert.equal(index.key, 'snapshot');
+  const done = await connector('result', read.bytes, { 'X-Tally-Parts': String(read.parts) });
+  assert.equal(done.status, 204, await done.text());
+  assert.equal(state.completions.length, 1);
+  // The workspace reads the parts back, in order, as the exact snapshot Tally produced - its raw xml included.
+  const parts = Array.from({ length: read.parts }, (_, offset) => state.bodies.get(partFileName(lease, offset + 1))!);
+  assert.ok(parts.every(Boolean), 'every part was stored');
+  const joined = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(joinBytes(parts))) as Record<string, unknown>;
+  // extractedAt is stamped independently by each call to sourceSnapshot, so only the rest must match exactly.
+  assert.deepEqual({ ...joined, extractedAt: undefined }, { ...JSON.parse(JSON.stringify(expected)), extractedAt: undefined });
+});
+
+function ledgerServer(t: { after: (callback: () => void) => void }) {
+  const sourceXml = (records: string) => '<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER>' +
+    '<BODY><DATA><COLLECTION>' + records + '</COLLECTION></DATA></BODY></ENVELOPE>';
+  const filler = 'x'.repeat(500_000);
+  const ledgers = Array.from({ length: 20 }, (_, number) =>
+    `<LEDGER NAME="Ledger ${number}"><NAME TYPE="String">Ledger ${number}</NAME><LEDGERCONTACT TYPE="String">${filler}</LEDGERCONTACT></LEDGER>`).join('');
+  return (async () => {
+    const server = createServer(async (request, response) => {
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const body = requestText(chunks);
+      if (body.includes('<ID>Tally SaaS Company</ID>')) return response.end(fixture('companies.xml'));
+      return response.end(sourceXml(ledgers));
+    }).listen(0, '127.0.0.1');
+    t.after(() => server.close());
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    return new TallyClient('127.0.0.1', address.port);
+  })();
+}
+
+test('a master snapshot whose parts do not reassemble to the job is refused', async (t) => {
+  const tally = await ledgerServer(t);
+  backend(t, { dataset: 'source-snapshot', collection: 'ledgers' });
+  const spec: JsonJob = { company: 'Synthetic & Co', parameters: { dataset: 'source-snapshot', collection: 'ledgers' } };
+  const read = await readJson(spec, tally, async (part, number) => {
+    // Corrupt the last byte of one part before it reaches storage, so the reassembled snapshot cannot be valid JSON.
+    const corrupted = part.slice();
+    if (number === 1) corrupted[corrupted.length - 1] = (corrupted[corrupted.length - 1]! ^ 0xff);
+    const stored = await connector(`parts/${number}`, corrupted);
+    assert.equal(stored.status, 204, await stored.text());
+  });
+  assert.ok(read && read.parts >= 2);
+  assert.equal((await connector('result', read.bytes, { 'X-Tally-Parts': String(read.parts) })).status, 400);
+});
+
+test('a master snapshot missing a part from this attempt is refused before anything is reassembled', async (t) => {
+  const tally = await ledgerServer(t);
+  backend(t, { dataset: 'source-snapshot', collection: 'ledgers' });
+  const spec: JsonJob = { company: 'Synthetic & Co', parameters: { dataset: 'source-snapshot', collection: 'ledgers' } };
+  const read = await readJson(spec, tally, async (part, number) => {
+    if (number !== 1) await connector(`parts/${number}`, part);
+  });
+  assert.ok(read && read.parts >= 2);
+  assert.equal((await connector('result', read.bytes, { 'X-Tally-Parts': String(read.parts) })).status, 400);
 });

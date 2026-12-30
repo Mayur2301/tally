@@ -6,7 +6,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { additionalNativeReportIds, additionalNativeReports, voucherDetailReportIds, voucherDetailReports } from '../../../packages/types/src/index.ts';
-import { isPartsIndex, joinParts, type PartsIndex } from '../../../packages/types/src/parts.ts';
+import { isPartsIndex, joinBytes, joinParts, type PartsIndex } from '../../../packages/types/src/parts.ts';
 import './styles.css';
 
 const url = import.meta.env.VITE_SUPABASE_URL;
@@ -318,15 +318,18 @@ function Dashboard({ session }: { session: Session }) {
   async function exportParts(id: string, index: PartsIndex, signal?: AbortSignal) {
     const { urls } = await api<{ urls: string[] }>(session, '/exports/' + id + '/parts' + orgQuery, { signal });
     if (urls.length !== index.parts) throw new Error('Some parts of this export are missing. Request it again.');
-    const parts = await Promise.all(urls.map(async (partUrl, offset) => {
+    const buffers = await Promise.all(urls.map(async (partUrl, offset) => {
       const response = await fetch(partUrl, { signal, credentials: 'omit' });
       const bytes = response.ok ? await response.arrayBuffer() : undefined;
       if (!bytes || bytes.byteLength !== index.bytes[offset]) {
         throw new Error(`Part ${offset + 1} of this export is unavailable or incomplete. Request it again.`);
       }
-      return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+      return new Uint8Array(bytes);
     }));
-    return joinParts(index, parts);
+    // A snapshot too large for one upload (a master collection, or a big single day) has no shape of its own per
+    // part: the parts are only valid once put back together in order, then parsed as the one result they came from.
+    if (index.key === 'snapshot') return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(joinBytes(buffers)));
+    return joinParts(index, buffers.map((bytes) => JSON.parse(new TextDecoder().decode(bytes)) as unknown));
   }
   async function exportJson(id: string, signal?: AbortSignal): Promise<unknown> {
     const { url } = await api<{ url: string }>(session, '/exports/' + id + orgQuery, { signal });

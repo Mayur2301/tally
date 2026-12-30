@@ -5,7 +5,7 @@ import { cors } from 'hono/cors';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { additionalNativeReports, datasets, sourceCollections, voucherDetailReports, writableCollections, type SourceCollection } from '../../../packages/types/src/index.ts';
-import { maxParts, partFileName, partsFormat, uploadLimitBytes } from '../../../packages/types/src/parts.ts';
+import { joinBytes, maxParts, partFileName, partsFormat, uploadLimitBytes } from '../../../packages/types/src/parts.ts';
 import { openapi } from './openapi.ts';
 import { companyName, externalId, guidField, periodSchema, pushJobSchema, pushRecordSchema, pushTaskSchema, reportSchema } from '../../../packages/validation/src/index.ts';
 
@@ -47,6 +47,10 @@ const snapshotIndex = z.object({ ...partsIndex, key: z.literal('records'), compa
   mappingVersion: z.literal(1), accountingStatus: z.literal('unreconciled'),
   days: z.array(z.object({ period: periodSchema, sha256, records: z.number().int().min(0) }).strict()).min(1).max(maxParts),
 }).strict();
+// A master collection (or a single day of vouchers) too large for one upload: parts are opaque byte slices of the
+// whole snapshot, carrying no shape or identity of their own, so this index is only bookkeeping - the snapshot itself
+// is only known, and only verified, once every part is downloaded and put back together in order.
+const snapshotBytesIndex = z.object({ ...partsIndex, key: z.literal('snapshot') }).strict();
 const partPath = /^(.+\/[0-9a-f-]{36})\.part-\d{4}\.json$/u;
 const pagination = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(100),
@@ -330,13 +334,46 @@ async function verifySnapshot(db: Db, actor: Actor, id: string, parameters: JobP
       await digest(source.xml) !== source.sha256) fail(400, 'Source snapshot does not match the job');
 }
 
+// Only a voucher range of more than one day is captured and uploaded one verified day at a time (see
+// packages/tally-engine's voucherDays). Everything else that is too big for one upload - a single day of vouchers,
+// or any master collection such as ledgers - travels as opaque byte slices of the one snapshot Tally already
+// returned, reassembled and checked whole once every slice has arrived.
+function multiDayVoucherSnapshot(parameters: JobParameters) {
+  const period = parameters.period as { from?: unknown; to?: unknown } | undefined;
+  return parameters.collection === 'vouchers' && !!period &&
+    typeof period.from === 'string' && typeof period.to === 'string' && period.from !== period.to;
+}
+
+/** Downloads a byte-chunked snapshot's parts, puts them back together in order, and checks the whole result. */
+async function verifySnapshotBytes(db: Db, actor: Actor, id: string, parameters: JobParameters, folder: string, lease: string, sizes: number[]) {
+  const bucket = db.storage.from('tally-exports');
+  const buffers: Uint8Array[] = [];
+  for (let offset = 0; offset < sizes.length; offset += 1) {
+    const download = await bucket.download(`${folder}/${partFileName(lease, offset + 1)}`);
+    if (download.error || !download.data) fail(400, 'Some parts of the result are missing or incomplete');
+    buffers.push(new Uint8Array(await download.data.arrayBuffer()));
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(joinBytes(buffers)));
+  } catch {
+    fail(400, 'The reassembled snapshot is not valid JSON');
+  }
+  await verifySnapshot(db, actor, id, parameters, payload, false);
+}
+
 /** Checks the index of a parts upload against its job and returns the part sizes it declares. */
-async function verifyIndex(db: Db, actor: Actor, id: string, parameters: JobParameters, payload: unknown) {
+async function verifyIndex(db: Db, actor: Actor, id: string, parameters: JobParameters, payload: unknown, folder: string, lease: string) {
   if (parameters.dataset !== 'source-snapshot') {
     const index = datasetIndex.parse(payload);
     if (index.bytes.length !== index.parts || (index.dataset !== undefined && index.dataset !== parameters.dataset)) {
       fail(400, 'Result index does not match the job');
     }
+    return index.bytes;
+  }
+  if (!multiDayVoucherSnapshot(parameters)) {
+    const index = snapshotBytesIndex.parse(payload);
+    await verifySnapshotBytes(db, actor, id, parameters, folder, lease, index.bytes);
     return index.bytes;
   }
   const params = sourceSnapshotInput.parse({ collection: parameters.collection, period: parameters.period });
@@ -382,7 +419,9 @@ api.post('/connector/jobs/:id/parts/:part', async (c) => {
   }
   const data = await c.req.arrayBuffer();
   if (job.parameters.dataset === 'source-snapshot') {
-    await verifySnapshot(db, actor, id, job.parameters, parseJson(data), true);
+    // An opaque byte slice of a master collection or a single big day has no shape of its own to check here; it is
+    // only verified once every part is in, by verifySnapshotBytes, when the job's final result index arrives.
+    if (multiDayVoucherSnapshot(job.parameters)) await verifySnapshot(db, actor, id, job.parameters, parseJson(data), true);
   } else {
     const bytes = new Uint8Array(data);
     const start = new TextDecoder().decode(bytes.subarray(0, 9));
@@ -418,7 +457,7 @@ api.post('/connector/jobs/:id/result', async (c) => {
   if (declaredParts !== undefined) {
     // An index is small; the rows are in the parts already uploaded for this attempt.
     if (!job.parameters.dataset || data.byteLength > 256 * 1024) fail(400, 'Invalid result index');
-    const bytes = await verifyIndex(db, actor, id, job.parameters, parseJson(data));
+    const bytes = await verifyIndex(db, actor, id, job.parameters, parseJson(data), folder, lease);
     if (bytes.length !== z.coerce.number().int().min(1).max(maxParts).parse(declaredParts)) fail(400, 'Invalid result index');
     await verifyParts(db, folder, lease, bytes);
   } else if (job.parameters.dataset === 'source-snapshot') {

@@ -1,6 +1,6 @@
 import type { TallyClient } from '../../../../packages/tally-engine/src/index.ts';
 import { sourceCollections, type Dataset, type DateRange, type SourceCollection } from '../../../../packages/types/src/index.ts';
-import { partsFormat, splitIntoParts, uploadLimitBytes, type PartsIndex } from '../../../../packages/types/src/parts.ts';
+import { partsFormat, splitBytes, splitIntoParts, uploadLimitBytes, type PartsIndex } from '../../../../packages/types/src/parts.ts';
 
 /** A job failure that would repeat on every attempt, so the service is told not to offer the job again. */
 export class PermanentError extends Error {}
@@ -53,7 +53,21 @@ export async function readJson(job: JsonJob, tally: TallyClient, uploadPart: Upl
   if (dataset === 'source-snapshot') {
     if (!collection) throw new PermanentError('The snapshot job is missing its source collection');
     if (collection === 'vouchers' && period && period.from !== period.to) return voucherDays(job, period, tally, uploadPart);
-    return { bytes: Buffer.from(JSON.stringify(await tally.sourceSnapshot(job.company, collection, period))), parts: 0 };
+    const bytes = Buffer.from(JSON.stringify(await tally.sourceSnapshot(job.company, collection, period)));
+    if (bytes.byteLength <= uploadLimitBytes) return { bytes, parts: 0 };
+    // A large master collection (thousands of ledgers or stock items) does not fit one upload. Its records and raw
+    // xml are already fully captured and verified against Tally; only moving them to the cloud needs splitting, so
+    // this slices the already-read bytes into opaque, numbered parts instead of asking Tally for less and risking a
+    // narrower, less complete capture.
+    let divided: Uint8Array[];
+    try {
+      divided = splitBytes(bytes);
+    } catch (failure) {
+      throw new PermanentError(failure instanceof Error ? failure.message : 'The result could not be divided');
+    }
+    for (const [offset, part] of divided.entries()) await uploadPart(part, offset + 1);
+    const index: PartsIndex = { format: partsFormat, version: 1, key: 'snapshot', parts: divided.length, bytes: divided.map((part) => part.byteLength) };
+    return { bytes: Buffer.from(JSON.stringify(index)), parts: divided.length };
   }
   if (!dataset) return undefined;
   const data = await tally.dataset(job.company, dataset, period, voucher_type, ledger);

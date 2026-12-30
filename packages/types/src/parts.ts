@@ -8,8 +8,12 @@ export const uploadLimitBytes = 8 * 1024 * 1024;
 export const partTargetBytes = 4 * 1024 * 1024;
 export const maxParts = 64;
 
-/** The rows a part carries: `data` for datasets, and `records` for a voucher snapshot, where each part is one day. */
-export type PartsKey = 'data' | 'records';
+/**
+ * The rows a part carries: `data` for datasets, `records` for a voucher snapshot (one day per part), and `snapshot`
+ * for any other source snapshot, where a part is just an opaque slice of bytes with no shape of its own - the whole
+ * snapshot (its records and its raw xml alike) is only valid once every part is concatenated back in order.
+ */
+export type PartsKey = 'data' | 'records' | 'snapshot';
 export type PartsIndex = Record<string, unknown> & {
   format: typeof partsFormat;
   version: 1;
@@ -25,7 +29,7 @@ const encoder = new TextEncoder();
 export function isPartsIndex(value: unknown): value is PartsIndex {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const { format, version, key, parts, bytes } = value as Record<string, unknown>;
-  return format === partsFormat && version === 1 && (key === 'data' || key === 'records') &&
+  return format === partsFormat && version === 1 && (key === 'data' || key === 'records' || key === 'snapshot') &&
     Number.isInteger(parts) && (parts as number) >= 1 && (parts as number) <= maxParts &&
     Array.isArray(bytes) && bytes.length === parts &&
     bytes.every((size) => Number.isInteger(size) && size > 0 && size <= uploadLimitBytes);
@@ -44,6 +48,24 @@ function concat(pieces: Uint8Array[]) {
     offset += piece.byteLength;
   }
   return joined;
+}
+
+/**
+ * Splits an arbitrary byte buffer into ordered, opaque slices of about `target` bytes each - unlike `splitIntoParts`,
+ * this does not need the buffer to be a JSON array of rows, so it fits any snapshot regardless of its shape. Use
+ * `joinBytes` to put the exact original bytes back together before parsing them.
+ */
+export function splitBytes(bytes: Uint8Array, target = partTargetBytes): Uint8Array[] {
+  const parts: Uint8Array[] = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += target) parts.push(bytes.subarray(offset, offset + target));
+  if (!parts.length) parts.push(bytes);
+  if (parts.length > maxParts) throw new Error(`This result needs more than ${maxParts} uploads.`);
+  return parts;
+}
+
+/** Puts the ordered, opaque parts `splitBytes` produced back into the exact original bytes. */
+export function joinBytes(parts: Uint8Array[]): Uint8Array {
+  return concat(parts);
 }
 
 /**
